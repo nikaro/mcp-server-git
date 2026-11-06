@@ -1,0 +1,133 @@
+// Command git-mcp-server is an MCP server exposing git operations as tools.
+//
+// Unlike library-based servers, every operation shells out to the real git
+// CLI, so local git configuration — commit.gpgsign, user.signingkey,
+// gpg.format=ssh, tag.gpgsign, gpg.ssh.* — is honored exactly as it is on
+// the command line. Signing is only overridden when a tool call passes an
+// explicit sign=true/false.
+//
+// Setting GIT_MCP_READ_ONLY=true registers only read-only tools: the
+// write-only tools are not exposed at all, and the mode-based tools
+// (git_branch, git_remote, git_tag, git_stash) reject mutating modes.
+package main
+
+import (
+	"context"
+	"log"
+	"os"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+const (
+	serverName    = "git-mcp-server"
+	serverVersion = "0.1.0"
+)
+
+func readOnly() *mcp.ToolAnnotations {
+	return &mcp.ToolAnnotations{ReadOnlyHint: true}
+}
+
+func main() {
+	server := mcp.NewServer(&mcp.Implementation{
+		Name:    serverName,
+		Version: serverVersion,
+	}, nil)
+
+	// Read-only tools.
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "git_status",
+		Description: "Show the working tree status (human readable) of the repository at path.",
+		Annotations: readOnly(),
+	}, gitStatus)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "git_log",
+		Description: "Show commit history. maxCount caps entries (default 50), revision optionally limits the range (e.g. HEAD~10..HEAD).",
+		Annotations: readOnly(),
+	}, gitLog)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "git_diff",
+		Description: "Show a diff. No target: unstaged working-tree changes; target only: working tree vs that commit; source+target: source..target range. staged=true diffs the index, paths limits to files, nameOnly/stat change the format, includeUntracked appends untracked files, contextLines sets -u (default 3).",
+		Annotations: readOnly(),
+	}, gitDiff)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "git_show",
+		Description: "Show a commit (default HEAD). statOnly=true limits output to the diffstat.",
+		Annotations: readOnly(),
+	}, gitShow)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "git_blame",
+		Description: "Line-by-line authorship of a file (parsed porcelain output). startLine/endLine limit the range, ignoreWhitespace passes -w.",
+		Annotations: readOnly(),
+	}, gitBlame)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "git_reflog",
+		Description: "Show HEAD reflog entries (default 20).",
+		Annotations: readOnly(),
+	}, gitReflog)
+
+	// Mode-based manage tools: always registered, but when GIT_MCP_READ_ONLY
+	// is set their handlers reject every mutating mode.
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "git_branch",
+		Description: "Manage branches. mode=list (default, structured list with current/commitHash/upstream; all/remote/limit filter it) | create (branchName, startPoint, force) | delete (branchName, force) | rename (branchName=old or current, newBranchName, force) | show-current. Only read-only modes when GIT_MCP_READ_ONLY is set.",
+	}, gitBranch)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "git_remote",
+		Description: "Manage remotes. mode=list (default) | add (name, url) | remove (name) | rename (name, newName) | get-url (name) | set-url (name, url). Only read-only modes when GIT_MCP_READ_ONLY is set.",
+	}, gitRemote)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "git_tag",
+		Description: "Tags: mode=list (limit caps entries) | create (tagName, commit, annotated, message, force; sign=nil lets tag.gpgsign config decide, false forces unsigned) | delete (tagName) | verify (tagName). Only read-only modes when GIT_MCP_READ_ONLY is set.",
+	}, gitTag)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "git_stash",
+		Description: "Stash operations: mode=list|push|pop|apply|drop|clear. push takes message/includeUntracked/keepIndex/files; pop/apply/drop take stashRef (e.g. stash@{1}); list takes limit. Only read-only mode when GIT_MCP_READ_ONLY is set.",
+	}, gitStash)
+
+	if !readOnlyMode() {
+		// Write-only tools: not registered at all in read-only mode.
+		mcp.AddTool(server, &mcp.Tool{
+			Name:        "git_init",
+			Description: "Initialize a new repository at path (bare=true for a bare repo).",
+		}, gitInit)
+		mcp.AddTool(server, &mcp.Tool{
+			Name:        "git_add",
+			Description: "Stage files (repo-relative paths) or everything (all=true). Returns the short status afterwards.",
+		}, gitAdd)
+		mcp.AddTool(server, &mcp.Tool{
+			Name: "git_commit",
+			Description: `Create a commit from staged changes (or filesToStage, staged atomically first).
+Signing: by default NO signing flag is passed, so git's own config decides (commit.gpgsign, user.signingkey, gpg.format — exactly like the git CLI). Pass sign=true to force --gpg-sign or sign=false to force --no-gpg-sign for this commit only. The result reports whether the commit actually ended up signed (signed, signatureStatus from git's %G?).`,
+		}, gitCommit)
+		mcp.AddTool(server, &mcp.Tool{
+			Name:        "git_checkout",
+			Description: "Checkout a branch/commit/tag (target), createBranch=true makes it 'git checkout -b' (track=true sets up upstream), force=true discards local changes, or pass paths to restore specific files.",
+		}, gitCheckout)
+		mcp.AddTool(server, &mcp.Tool{
+			Name:        "git_merge",
+			Description: `Merge a branch. abort=true runs 'git merge --abort'. On conflicts the result has success=false, conflicts=true and the conflicted file list (not an error). Merge commits follow the same signing policy as git_commit (config by default, sign= overrides).`,
+		}, gitMerge)
+		mcp.AddTool(server, &mcp.Tool{
+			Name:        "git_reset",
+			Description: "Reset the index/working tree: mode is soft|mixed|hard|merge|keep, target defaults to HEAD.",
+		}, gitReset)
+		mcp.AddTool(server, &mcp.Tool{
+			Name:        "git_push",
+			Description: "Push to a remote (default origin). Supports branch/remoteBranch refspecs, force, forceWithLease, setUpstream, tags, delete and dryRun. Reports pushed and rejected refs.",
+		}, gitPush)
+		mcp.AddTool(server, &mcp.Tool{
+			Name:        "git_pull",
+			Description: "Pull from a remote (default origin), optionally a branch, optionally with rebase=true.",
+		}, gitPull)
+		mcp.AddTool(server, &mcp.Tool{
+			Name:        "git_fetch",
+			Description: "Fetch from a remote (or all=true), optionally with prune=true.",
+		}, gitFetch)
+	}
+
+	if err := server.Run(context.Background(), &mcp.StdioTransport{}); err != nil {
+		log.Printf("server error: %v", err)
+		os.Exit(1)
+	}
+}

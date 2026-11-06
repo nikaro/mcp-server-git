@@ -1,0 +1,44 @@
+# Computes the next semantic version from the conventional commits pushed to main
+# and pushes the release tag with semrel (https://www.semrel.io). The pushed tag
+# then triggers the publish workflow (.woodpecker/publish.yml).
+# Requires a repository secret named `semrel_release_token` holding a personal
+# access token of the repo owner (nicolas) with the `write:repository` scope.
+when:
+  - event: push
+    branch: main
+
+# Serialize releases: two pushes to main must not run semrel concurrently, they
+# would compute the same tag and one of the pushes would fail.
+concurrency: 1
+
+# semrel needs the full history and all tags to find the last release; fetching
+# tags implies a full (non-partial) clone. The clone image must be on the
+# server's trusted clone allow list (netrc is injected into it).
+clone:
+  git:
+    image: docker.io/woodpeckerci/plugin-git
+    settings:
+      tags: true
+
+steps:
+  # Runs as root like the clone step: the workspace .git stays root-owned and the
+  # alpine image's default user (uid 10001) could not write to it. The distroless
+  # variant is unusable here: no shell, broken git.
+  release:
+    image: ghcr.io/semrels/semrel:0.28.3-alpine
+    backend_options:
+      docker:
+        user: root
+    environment:
+      FORGEJO_TOKEN:
+        from_secret: semrel_release_token
+    commands:
+      # Secrets are only injected into step containers at runtime, never while
+      # clone settings are evaluated, so the authenticated remote is set here.
+      - git config --global --add safe.directory "$CI_WORKSPACE"
+      - git config --global user.email "$CI_COMMIT_AUTHOR_EMAIL"
+      - git config --global user.name "$CI_COMMIT_AUTHOR"
+      - git remote set-url origin "https://$CI_REPO_OWNER:$FORGEJO_TOKEN@${CI_REPO_CLONE_URL#*://}"
+      # semrel 0.28.3 creates the tag locally but does not push it.
+      - semrel release
+      - git push origin --tags

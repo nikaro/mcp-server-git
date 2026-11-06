@@ -1,0 +1,775 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"regexp"
+	"strings"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+type initIn struct {
+	Path string `json:"path"`
+	Bare bool   `json:"bare,omitempty"`
+}
+
+func gitInit(ctx context.Context, req *mcp.CallToolRequest, in initIn) (*mcp.CallToolResult, textOut, error) {
+	args := []string{"init"}
+	if in.Bare {
+		args = append(args, "--bare")
+	}
+	args = append(args, in.Path)
+	out, err := runGit(ctx, ".", args...)
+	if err != nil {
+		return nil, textOut{}, err
+	}
+	return nil, textOut{Output: out}, nil
+}
+
+type addIn struct {
+	Path  string   `json:"path"`
+	Files []string `json:"files,omitempty"` // repo-relative paths; empty + All stages everything
+	All   bool     `json:"all,omitempty"`
+}
+
+func gitAdd(ctx context.Context, req *mcp.CallToolRequest, in addIn) (*mcp.CallToolResult, textOut, error) {
+	root, err := resolveRepo(in.Path)
+	if err != nil {
+		return nil, textOut{}, err
+	}
+	var args []string
+	switch {
+	case in.All:
+		args = []string{"add", "--all"}
+	case len(in.Files) > 0:
+		if err := rejectFlags("file", in.Files); err != nil {
+			return nil, textOut{}, err
+		}
+		args = append([]string{"add", "--"}, in.Files...)
+	default:
+		return nil, textOut{}, fmt.Errorf("provide files or all=true")
+	}
+	out, err := runGit(ctx, root, args...)
+	if err != nil {
+		return nil, textOut{}, err
+	}
+	status, _ := runGit(ctx, root, "status", "--short")
+	return nil, textOut{Output: strings.TrimSpace(out + "\n" + status)}, nil
+}
+
+type commitIn struct {
+	Path         string   `json:"path"`
+	Message      string   `json:"message"`
+	Sign         *bool    `json:"sign,omitempty"` // nil = let git config (commit.gpgsign) decide; true/false override for this commit
+	Amend        bool     `json:"amend,omitempty"`
+	AllowEmpty   bool     `json:"allowEmpty,omitempty"`
+	NoVerify     bool     `json:"noVerify,omitempty"`
+	AuthorName   string   `json:"authorName,omitempty"`
+	AuthorEmail  string   `json:"authorEmail,omitempty"`
+	FilesToStage []string `json:"filesToStage,omitempty"`
+}
+
+type commitOut struct {
+	Commit           string `json:"commit"`
+	Short            string `json:"short"`
+	Message          string `json:"message"`
+	Signed           bool   `json:"signed"`
+	SignatureStatus  string `json:"signatureStatus"` // git %G?: G good, B bad, U/X/Y/R key states, E unverifiable, N none
+	SignatureSummary string `json:"signatureSummary,omitempty"`
+}
+
+func gitCommit(ctx context.Context, req *mcp.CallToolRequest, in commitIn) (*mcp.CallToolResult, commitOut, error) {
+	root, err := resolveRepo(in.Path)
+	if err != nil {
+		return nil, commitOut{}, err
+	}
+	if in.Message == "" {
+		return nil, commitOut{}, fmt.Errorf("message is required")
+	}
+	if len(in.FilesToStage) > 0 {
+		if err := rejectFlags("file", in.FilesToStage); err != nil {
+			return nil, commitOut{}, err
+		}
+		if _, err := runGit(ctx, root, append([]string{"add", "--"}, in.FilesToStage...)...); err != nil {
+			return nil, commitOut{}, err
+		}
+	}
+
+	args := []string{"commit", "-m", in.Message}
+	// Signing: pass no signing flag unless the caller explicitly overrides.
+	// git then applies commit.gpgsign / user.signingkey / gpg.format from the
+	// repo and global config — the behavior the other servers miss.
+	args = append(args, signingFlags(in.Sign, "--gpg-sign", "--no-gpg-sign")...)
+	if in.Amend {
+		args = append(args, "--amend")
+	}
+	if in.AllowEmpty {
+		args = append(args, "--allow-empty")
+	}
+	if in.NoVerify {
+		args = append(args, "--no-verify")
+	}
+	if in.AuthorName != "" && in.AuthorEmail != "" {
+		args = append(args, "--author", fmt.Sprintf("%s <%s>", in.AuthorName, in.AuthorEmail))
+	}
+	if _, err := runGit(ctx, root, args...); err != nil {
+		return nil, commitOut{}, err
+	}
+
+	hash, err := runGit(ctx, root, "rev-parse", "HEAD")
+	if err != nil {
+		return nil, commitOut{}, err
+	}
+	hash = strings.TrimSpace(hash)
+	short, _ := runGit(ctx, root, "rev-parse", "--short", "HEAD")
+	status, err := signatureStatus(ctx, root, "HEAD")
+	if err != nil {
+		return nil, commitOut{}, err
+	}
+	summary, _ := runGit(ctx, root, "log", "-1", "--format=%GF")
+	out := commitOut{
+		Commit:           hash,
+		Short:            strings.TrimSpace(short),
+		Message:          in.Message,
+		Signed:           status != "N",
+		SignatureStatus:  status,
+		SignatureSummary: strings.TrimSpace(summary),
+	}
+	return nil, out, nil
+}
+
+type branchInfo struct {
+	Name       string `json:"name"`
+	Current    bool   `json:"current"`
+	CommitHash string `json:"commitHash"`
+	Upstream   string `json:"upstream,omitempty"`
+}
+
+type branchIn struct {
+	Path          string `json:"path"`
+	Mode          string `json:"mode,omitempty"` // list (default) | create | delete | rename | show-current
+	BranchName    string `json:"branchName,omitempty"`
+	NewBranchName string `json:"newBranchName,omitempty"`
+	StartPoint    string `json:"startPoint,omitempty"`
+	Force         bool   `json:"force,omitempty"`
+	All           bool   `json:"all,omitempty"`    // list: include remote branches
+	Remote        bool   `json:"remote,omitempty"` // list: only remote branches
+	Limit         int    `json:"limit,omitempty"`  // list: cap entries
+}
+
+type branchOut struct {
+	Mode          string       `json:"mode"`
+	Branches      []branchInfo `json:"branches,omitempty"`
+	CurrentBranch string       `json:"currentBranch,omitempty"`
+	Message       string       `json:"message,omitempty"`
+}
+
+func gitBranch(ctx context.Context, req *mcp.CallToolRequest, in branchIn) (*mcp.CallToolResult, branchOut, error) {
+	root, err := resolveRepo(in.Path)
+	if err != nil {
+		return nil, branchOut{}, err
+	}
+	mode := in.Mode
+	if mode == "" {
+		mode = "list"
+	}
+	if err := rejectWriteMode(mode, "list", "show-current"); err != nil {
+		return nil, branchOut{}, err
+	}
+	if err := rejectFlags("branchName", []string{in.BranchName, in.NewBranchName, in.StartPoint}); err != nil {
+		return nil, branchOut{}, err
+	}
+	switch mode {
+	case "list":
+		pattern := "refs/heads"
+		if in.Remote {
+			pattern = "refs/remotes"
+		} else if in.All {
+			pattern = "refs/heads refs/remotes"
+		}
+		args := []string{"for-each-ref", "--format=%(refname:short)%09%(HEAD)%09%(objectname)%09%(upstream:short)"}
+		if in.Limit > 0 {
+			args = append(args, fmt.Sprintf("--count=%d", in.Limit))
+		}
+		args = append(args, strings.Fields(pattern)...)
+		out, err := runGit(ctx, root, args...)
+		if err != nil {
+			return nil, branchOut{}, err
+		}
+		res := branchOut{Mode: mode}
+		for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+			if line == "" {
+				continue
+			}
+			f := strings.Split(line, "\t")
+			b := branchInfo{Name: f[0], CommitHash: f[2]}
+			if len(f) > 1 && f[1] == "*" {
+				b.Current = true
+			}
+			if len(f) > 3 {
+				b.Upstream = f[3]
+			}
+			res.Branches = append(res.Branches, b)
+		}
+		return nil, res, nil
+	case "create":
+		if in.BranchName == "" {
+			return nil, branchOut{}, fmt.Errorf("branchName is required for mode=create")
+		}
+		args := []string{"branch"}
+		if in.Force {
+			args = append(args, "-f")
+		}
+		args = append(args, in.BranchName)
+		if in.StartPoint != "" {
+			args = append(args, in.StartPoint)
+		}
+		out, err := runGit(ctx, root, args...)
+		return nil, branchOut{Mode: mode, Message: strings.TrimSpace(out)}, err
+	case "delete":
+		if in.BranchName == "" {
+			return nil, branchOut{}, fmt.Errorf("branchName is required for mode=delete")
+		}
+		args := []string{"branch"}
+		if in.Force {
+			args = append(args, "-D")
+		} else {
+			args = append(args, "-d")
+		}
+		args = append(args, in.BranchName)
+		out, err := runGit(ctx, root, args...)
+		return nil, branchOut{Mode: mode, Message: strings.TrimSpace(out)}, err
+	case "rename":
+		old := in.BranchName
+		if old == "" {
+			cur, err := runGit(ctx, root, "branch", "--show-current")
+			if err != nil {
+				return nil, branchOut{}, err
+			}
+			old = strings.TrimSpace(cur)
+		}
+		if in.NewBranchName == "" {
+			return nil, branchOut{}, fmt.Errorf("newBranchName is required for mode=rename")
+		}
+		args := []string{"branch"}
+		if in.Force {
+			args = append(args, "-M")
+		} else {
+			args = append(args, "-m")
+		}
+		args = append(args, old, in.NewBranchName)
+		out, err := runGit(ctx, root, args...)
+		return nil, branchOut{Mode: mode, Message: strings.TrimSpace(out)}, err
+	case "show-current":
+		out, err := runGit(ctx, root, "branch", "--show-current")
+		if err != nil {
+			return nil, branchOut{}, err
+		}
+		return nil, branchOut{Mode: mode, CurrentBranch: strings.TrimSpace(out)}, nil
+	default:
+		return nil, branchOut{}, fmt.Errorf("unknown mode %q (want list|create|delete|rename|show-current)", mode)
+	}
+}
+
+type checkoutIn struct {
+	Path         string   `json:"path"`
+	Target       string   `json:"target"` // branch, commit or tag
+	CreateBranch bool     `json:"createBranch,omitempty"`
+	Force        bool     `json:"force,omitempty"`
+	Track        bool     `json:"track,omitempty"` // with createBranch: set up tracking
+	Paths        []string `json:"paths,omitempty"` // restore specific files instead of switching
+}
+
+func gitCheckout(ctx context.Context, req *mcp.CallToolRequest, in checkoutIn) (*mcp.CallToolResult, textOut, error) {
+	root, err := resolveRepo(in.Path)
+	if err != nil {
+		return nil, textOut{}, err
+	}
+	if err := rejectFlag("target", in.Target); err != nil {
+		return nil, textOut{}, err
+	}
+	if err := rejectFlags("path", in.Paths); err != nil {
+		return nil, textOut{}, err
+	}
+	args := []string{"checkout"}
+	if in.Force {
+		args = append(args, "--force")
+	}
+	if in.CreateBranch {
+		args = append(args, "-b")
+		if in.Track {
+			args = append(args, "--track")
+		}
+	}
+	if len(in.Paths) > 0 {
+		args = append(args, "--")
+		args = append(args, in.Paths...)
+	} else {
+		args = append(args, in.Target)
+	}
+	out, err := runGit(ctx, root, args...)
+	if err != nil {
+		return nil, textOut{}, err
+	}
+	return nil, textOut{Output: out}, nil
+}
+
+type mergeIn struct {
+	Path     string `json:"path"`
+	Branch   string `json:"branch,omitempty"` // empty + Abort=true aborts the in-progress merge
+	Abort    bool   `json:"abort,omitempty"`
+	NoFF     bool   `json:"noFastForward,omitempty"`
+	Squash   bool   `json:"squash,omitempty"`
+	Strategy string `json:"strategy,omitempty"`
+	Message  string `json:"message,omitempty"`
+	Sign     *bool  `json:"sign,omitempty"` // nil = git config (commit.gpgsign) decides for the merge commit
+}
+
+type mergeOut struct {
+	Success         bool     `json:"success"`
+	Conflicts       bool     `json:"conflicts"`
+	ConflictedFiles []string `json:"conflictedFiles,omitempty"`
+	Message         string   `json:"message"`
+	Signed          bool     `json:"signed"`
+	SignatureStatus string   `json:"signatureStatus,omitempty"`
+}
+
+func gitMerge(ctx context.Context, req *mcp.CallToolRequest, in mergeIn) (*mcp.CallToolResult, mergeOut, error) {
+	root, err := resolveRepo(in.Path)
+	if err != nil {
+		return nil, mergeOut{}, err
+	}
+	args := []string{"merge"}
+	if in.Abort {
+		args = append(args, "--abort")
+	} else {
+		if err := rejectFlag("branch", in.Branch); err != nil {
+			return nil, mergeOut{}, err
+		}
+		if in.NoFF {
+			args = append(args, "--no-ff")
+		}
+		if in.Squash {
+			args = append(args, "--squash")
+		}
+		if in.Strategy != "" {
+			args = append(args, "--strategy="+in.Strategy)
+		}
+		if in.Message != "" {
+			args = append(args, "-m", in.Message)
+		}
+		// Same signing policy as commit: no flag unless explicitly overridden,
+		// so commit.gpgsign applies to the merge commit via git itself.
+		args = append(args, signingFlags(in.Sign, "--gpg-sign", "--no-gpg-sign")...)
+		args = append(args, in.Branch)
+	}
+	stdout, stderr, err := runGitFull(ctx, root, args...)
+	combined := stdout + stderr
+	if err != nil {
+		// A merge that stops on conflicts exits non-zero; that is a result,
+		// not a failure — surface the conflicted files for the model to act on.
+		if !in.Abort && strings.Contains(combined, "CONFLICT") {
+			files, _ := runGit(ctx, root, "diff", "--name-only", "--diff-filter=U")
+			var conflicted []string
+			for _, f := range strings.Split(files, "\n") {
+				if f = strings.TrimSpace(f); f != "" {
+					conflicted = append(conflicted, f)
+				}
+			}
+			return nil, mergeOut{
+				Success:         false,
+				Conflicts:       true,
+				ConflictedFiles: conflicted,
+				Message:         strings.TrimSpace(combined),
+			}, nil
+		}
+		return nil, mergeOut{}, err
+	}
+	out := mergeOut{Success: true, Message: strings.TrimSpace(combined)}
+	if !in.Abort && !in.Squash {
+		if s, err := signatureStatus(ctx, root, "HEAD"); err == nil {
+			out.Signed = s != "N"
+			out.SignatureStatus = s
+		}
+	}
+	return nil, out, nil
+}
+
+type resetIn struct {
+	Path   string `json:"path"`
+	Mode   string `json:"mode"` // soft | mixed | hard | merge | keep
+	Target string `json:"target,omitempty"`
+}
+
+func gitReset(ctx context.Context, req *mcp.CallToolRequest, in resetIn) (*mcp.CallToolResult, textOut, error) {
+	root, err := resolveRepo(in.Path)
+	if err != nil {
+		return nil, textOut{}, err
+	}
+	mode := strings.ToLower(in.Mode)
+	switch mode {
+	case "soft", "mixed", "hard", "merge", "keep":
+	default:
+		return nil, textOut{}, fmt.Errorf("mode must be soft, mixed, hard, merge or keep")
+	}
+	target := in.Target
+	if target == "" {
+		target = "HEAD"
+	}
+	if err := rejectFlag("target", target); err != nil {
+		return nil, textOut{}, err
+	}
+	out, err := runGit(ctx, root, "reset", "--"+mode, target)
+	if err != nil {
+		return nil, textOut{}, err
+	}
+	return nil, textOut{Output: out}, nil
+}
+
+type stashIn struct {
+	Path             string   `json:"path"`
+	Mode             string   `json:"mode"` // list | push | pop | apply | drop | clear
+	Message          string   `json:"message,omitempty"`
+	IncludeUntracked bool     `json:"includeUntracked,omitempty"`
+	KeepIndex        bool     `json:"keepIndex,omitempty"`
+	StashRef         string   `json:"stashRef,omitempty"` // e.g. stash@{1}
+	Files            []string `json:"files,omitempty"`    // push: limit to these paths
+	Limit            int      `json:"limit,omitempty"`    // list: cap entries
+}
+
+type stashOut struct {
+	Mode    string   `json:"mode"`
+	Entries []string `json:"entries,omitempty"`
+	Message string   `json:"message,omitempty"`
+}
+
+func gitStash(ctx context.Context, req *mcp.CallToolRequest, in stashIn) (*mcp.CallToolResult, stashOut, error) {
+	root, err := resolveRepo(in.Path)
+	if err != nil {
+		return nil, stashOut{}, err
+	}
+	mode := in.Mode
+	if mode == "" {
+		mode = "list"
+	}
+	if err := rejectWriteMode(mode, "list"); err != nil {
+		return nil, stashOut{}, err
+	}
+	var args []string
+	switch mode {
+	case "list":
+		args = []string{"stash", "list", "--format=%gd%x09%ct%x09%gs"}
+		if in.Limit > 0 {
+			args = append(args, fmt.Sprintf("-%d", in.Limit))
+		}
+	case "clear":
+		args = []string{"stash", "clear"}
+	case "push":
+		args = []string{"stash", "push"}
+		if in.Message != "" {
+			args = append(args, "-m", in.Message)
+		}
+		if in.IncludeUntracked {
+			args = append(args, "--include-untracked")
+		}
+		if in.KeepIndex {
+			args = append(args, "--keep-index")
+		}
+		if len(in.Files) > 0 {
+			if err := rejectFlags("file", in.Files); err != nil {
+				return nil, stashOut{}, err
+			}
+			args = append(args, "--")
+			args = append(args, in.Files...)
+		}
+	case "pop", "apply":
+		args = []string{"stash", mode}
+		if in.StashRef != "" {
+			if err := rejectFlag("stashRef", in.StashRef); err != nil {
+				return nil, stashOut{}, err
+			}
+			args = append(args, in.StashRef)
+		}
+	case "drop":
+		args = []string{"stash", "drop"}
+		if in.StashRef != "" {
+			if err := rejectFlag("stashRef", in.StashRef); err != nil {
+				return nil, stashOut{}, err
+			}
+			args = append(args, in.StashRef)
+		}
+	default:
+		return nil, stashOut{}, fmt.Errorf("unknown mode %q (want list|push|pop|apply|drop|clear)", mode)
+	}
+	stdout, stderr, err := runGitFull(ctx, root, args...)
+	if err != nil {
+		// pop/apply conflict: stash kept, exit non-zero — report, don't fail hard.
+		if (mode == "pop" || mode == "apply") && strings.Contains(stdout+stderr, "CONFLICT") {
+			return nil, stashOut{Mode: mode, Message: strings.TrimSpace(stdout + stderr)}, nil
+		}
+		return nil, stashOut{}, err
+	}
+	res := stashOut{Mode: mode, Message: strings.TrimSpace(stdout + stderr)}
+	if mode == "list" {
+		for _, l := range strings.Split(strings.TrimSpace(stdout), "\n") {
+			if l != "" {
+				res.Entries = append(res.Entries, l)
+			}
+		}
+	}
+	return nil, res, nil
+}
+
+type pushIn struct {
+	Path           string `json:"path"`
+	Remote         string `json:"remote,omitempty"` // default origin
+	Branch         string `json:"branch,omitempty"`
+	RemoteBranch   string `json:"remoteBranch,omitempty"`
+	Force          bool   `json:"force,omitempty"`
+	ForceWithLease bool   `json:"forceWithLease,omitempty"`
+	SetUpstream    bool   `json:"setUpstream,omitempty"`
+	Tags           bool   `json:"tags,omitempty"`
+	Delete         bool   `json:"delete,omitempty"`
+	DryRun         bool   `json:"dryRun,omitempty"`
+}
+
+type pushOut struct {
+	Success      bool     `json:"success"`
+	Remote       string   `json:"remote"`
+	PushedRefs   []string `json:"pushedRefs,omitempty"`
+	RejectedRefs []string `json:"rejectedRefs,omitempty"`
+	Message      string   `json:"message"`
+}
+
+var (
+	pushRefRe    = regexp.MustCompile(`\s+(\S+)\s+->\s+(\S+)`)
+	pushRejectRe = regexp.MustCompile(`!\s+\[rejected\]\s+(\S+)`)
+)
+
+func gitPush(ctx context.Context, req *mcp.CallToolRequest, in pushIn) (*mcp.CallToolResult, pushOut, error) {
+	root, err := resolveRepo(in.Path)
+	if err != nil {
+		return nil, pushOut{}, err
+	}
+	remote := in.Remote
+	if remote == "" {
+		remote = "origin"
+	}
+	if err := rejectFlag("remote", remote); err != nil {
+		return nil, pushOut{}, err
+	}
+	if err := rejectFlags("branch", []string{in.Branch, in.RemoteBranch}); err != nil {
+		return nil, pushOut{}, err
+	}
+
+	args := []string{"push"}
+	if in.Delete {
+		if in.Branch == "" && in.RemoteBranch == "" {
+			return nil, pushOut{}, fmt.Errorf("branch or remoteBranch is required with delete")
+		}
+		args = append(args, "--delete")
+	}
+	args = append(args, remote)
+	switch {
+	case in.Branch != "" && in.RemoteBranch != "" && in.RemoteBranch != in.Branch:
+		args = append(args, in.Branch+":"+in.RemoteBranch)
+	case in.Branch != "":
+		args = append(args, in.Branch)
+	case in.RemoteBranch != "":
+		args = append(args, "HEAD:"+in.RemoteBranch)
+	}
+	switch {
+	case in.Force:
+		args = append(args, "--force")
+	case in.ForceWithLease:
+		args = append(args, "--force-with-lease")
+	}
+	if in.SetUpstream {
+		args = append(args, "--set-upstream")
+	}
+	if in.Tags {
+		args = append(args, "--tags")
+	}
+	if in.DryRun {
+		args = append(args, "--dry-run")
+	}
+
+	// git push reports progress on stderr.
+	stdout, stderr, err := runGitFull(ctx, root, args...)
+	combined := stdout + stderr
+	if err != nil {
+		return nil, pushOut{}, err
+	}
+	res := pushOut{Success: true, Remote: remote, Message: strings.TrimSpace(combined)}
+	for _, l := range strings.Split(combined, "\n") {
+		if m := pushRefRe.FindStringSubmatch(l); m != nil {
+			res.PushedRefs = append(res.PushedRefs, m[1]+" -> "+m[2])
+		}
+		if m := pushRejectRe.FindStringSubmatch(l); m != nil {
+			res.RejectedRefs = append(res.RejectedRefs, m[1])
+		}
+	}
+	res.Success = len(res.RejectedRefs) == 0
+	return nil, res, nil
+}
+
+type pullIn struct {
+	Path   string `json:"path"`
+	Remote string `json:"remote,omitempty"`
+	Branch string `json:"branch,omitempty"`
+	Rebase bool   `json:"rebase,omitempty"`
+}
+
+func gitPull(ctx context.Context, req *mcp.CallToolRequest, in pullIn) (*mcp.CallToolResult, textOut, error) {
+	root, err := resolveRepo(in.Path)
+	if err != nil {
+		return nil, textOut{}, err
+	}
+	args := []string{"pull"}
+	if in.Rebase {
+		args = append(args, "--rebase")
+	}
+	if in.Remote != "" {
+		if err := rejectFlag("remote", in.Remote); err != nil {
+			return nil, textOut{}, err
+		}
+		args = append(args, in.Remote)
+	}
+	if in.Branch != "" {
+		if err := rejectFlag("branch", in.Branch); err != nil {
+			return nil, textOut{}, err
+		}
+		args = append(args, in.Branch)
+	}
+	out, err := runGit(ctx, root, args...)
+	if err != nil {
+		return nil, textOut{}, err
+	}
+	return nil, textOut{Output: out}, nil
+}
+
+type fetchIn struct {
+	Path   string `json:"path"`
+	Remote string `json:"remote,omitempty"`
+	All    bool   `json:"all,omitempty"`
+	Prune  bool   `json:"prune,omitempty"`
+}
+
+func gitFetch(ctx context.Context, req *mcp.CallToolRequest, in fetchIn) (*mcp.CallToolResult, textOut, error) {
+	root, err := resolveRepo(in.Path)
+	if err != nil {
+		return nil, textOut{}, err
+	}
+	args := []string{"fetch"}
+	if in.All {
+		args = append(args, "--all")
+	}
+	if in.Prune {
+		args = append(args, "--prune")
+	}
+	if in.Remote != "" {
+		if err := rejectFlag("remote", in.Remote); err != nil {
+			return nil, textOut{}, err
+		}
+		args = append(args, in.Remote)
+	}
+	out, err := runGit(ctx, root, args...)
+	if err != nil {
+		return nil, textOut{}, err
+	}
+	return nil, textOut{Output: out}, nil
+}
+
+type tagIn struct {
+	Path      string `json:"path"`
+	Mode      string `json:"mode"` // list | create | delete | verify
+	TagName   string `json:"tagName,omitempty"`
+	Commit    string `json:"commit,omitempty"` // create: commit to tag (default HEAD)
+	Message   string `json:"message,omitempty"`
+	Annotated bool   `json:"annotated,omitempty"`
+	Force     bool   `json:"force,omitempty"`
+	Sign      *bool  `json:"sign,omitempty"`  // create: nil = git config (tag.gpgsign) decides; false forces unsigned via -c
+	Limit     int    `json:"limit,omitempty"` // list: cap entries
+}
+
+func gitTag(ctx context.Context, req *mcp.CallToolRequest, in tagIn) (*mcp.CallToolResult, textOut, error) {
+	root, err := resolveRepo(in.Path)
+	if err != nil {
+		return nil, textOut{}, err
+	}
+	mode := in.Mode
+	if mode == "" {
+		mode = "list"
+	}
+	if err := rejectWriteMode(mode, "list", "verify"); err != nil {
+		return nil, textOut{}, err
+	}
+	switch mode {
+	case "list":
+		// tag list has no --count; cap the lines in Go.
+		out, err := runGit(ctx, root, "tag", "--list", "--format=%(refname:short)%09%(objecttype)%09%(subject)")
+		if err != nil {
+			return nil, textOut{}, err
+		}
+		if in.Limit > 0 {
+			lines := strings.Split(strings.TrimSpace(out), "\n")
+			if len(lines) > in.Limit {
+				out = strings.Join(lines[:in.Limit], "\n")
+			}
+		}
+		return nil, textOut{Output: out}, nil
+	case "create":
+		if err := rejectFlag("tagName", in.TagName); err != nil {
+			return nil, textOut{}, err
+		}
+		if in.TagName == "" {
+			return nil, textOut{}, fmt.Errorf("tagName is required for mode=create")
+		}
+		if err := rejectFlag("commit", in.Commit); err != nil {
+			return nil, textOut{}, err
+		}
+		args := []string{"tag"}
+		// Explicit sign=false must beat tag.gpgsign=true; git tag has no
+		// --no-sign, so override the config for this one command.
+		if in.Sign != nil && !*in.Sign {
+			args = append([]string{"-c", "tag.gpgsign=false"}, args...)
+		}
+		if in.Force {
+			args = append(args, "-f")
+		}
+		switch {
+		case in.Sign != nil && *in.Sign:
+			args = append(args, "-s")
+			if in.Message != "" {
+				args = append(args, "-m", in.Message)
+			}
+		case in.Annotated:
+			args = append(args, "-a")
+			if in.Message != "" {
+				args = append(args, "-m", in.Message)
+			}
+		}
+		args = append(args, in.TagName)
+		if in.Commit != "" {
+			args = append(args, in.Commit)
+		}
+		out, err := runGit(ctx, root, args...)
+		return nil, textOut{Output: out}, err
+	case "delete":
+		if err := rejectFlag("tagName", in.TagName); err != nil {
+			return nil, textOut{}, err
+		}
+		out, err := runGit(ctx, root, "tag", "-d", in.TagName)
+		return nil, textOut{Output: out}, err
+	case "verify":
+		if err := rejectFlag("tagName", in.TagName); err != nil {
+			return nil, textOut{}, err
+		}
+		// %G? gives the signature verdict; verify exits non-zero on bad/missing.
+		out, err := runGit(ctx, root, "tag", "-v", in.TagName)
+		return nil, textOut{Output: out}, err
+	default:
+		return nil, textOut{}, fmt.Errorf("unknown mode %q (want list|create|delete|verify)", mode)
+	}
+}

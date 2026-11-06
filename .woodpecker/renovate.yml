@@ -1,0 +1,26 @@
+when:
+  - event: cron
+    cron: renovate
+
+skip_clone: true
+
+steps:
+  renovate:
+    image: docker.io/renovate/renovate:44.221.1
+    environment:
+      LOG_LEVEL: debug
+      RENOVATE_PLATFORM: forgejo
+      RENOVATE_ENDPOINT: ${CI_FORGE_URL}
+      RENOVATE_REPOSITORIES: ${CI_REPO}
+      RENOVATE_DETECT_HOST_RULES_FROM_ENV: "true"
+      RENOVATE_DOCKER_DOCKER_IO_USERNAME:
+        from_secret: renovate_docker_docker_io_username
+      RENOVATE_DOCKER_DOCKER_IO_PASSWORD:
+        from_secret: renovate_docker_docker_io_password
+      RENOVATE_X_DOCKER_HUB_TAGS_DISABLE: "true"
+      RENOVATE_TOKEN:
+        from_secret: renovate_token
+      RENOVATE_GITHUB_COM_TOKEN:
+        from_secret: renovate_github_com_token
+    commands:
+      - renovate

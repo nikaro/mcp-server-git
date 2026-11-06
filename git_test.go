@@ -1,0 +1,233 @@
+package main
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// setupRepo creates a temp repo with one committed file and returns its path.
+func setupRepo(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	ctx := context.Background()
+	if _, err := runGit(ctx, dir, "init", "-b", "main"); err != nil {
+		t.Fatal(err)
+	}
+	for _, kv := range [][2]string{{"user.name", "Test"}, {"user.email", "test@example.com"}} {
+		if _, err := runGit(ctx, dir, "config", kv[0], kv[1]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("one\ntwo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(ctx, dir, "add", "a.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(ctx, dir, "commit", "-m", "initial"); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// TestCommitHonorsGitConfig is the core regression test: with
+// commit.gpgsign=true in the repo config, git_commit must go through git's
+// signing path (and fail here, no key) rather than silently writing an
+// unsigned commit the way library-based servers do.
+func TestCommitHonorsGitConfig(t *testing.T) {
+	dir := setupRepo(t)
+	ctx := context.Background()
+
+	// gpgsign on, bogus key: plain call must fail (config honored), and the
+	// explicit sign=false override must succeed and report unsigned.
+	if _, err := runGit(ctx, dir, "config", "commit.gpgsign", "true"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(ctx, dir, "config", "user.signingkey", "0xDEADBEEF"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "b.txt"), []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	in := commitIn{Path: dir, Message: "second", FilesToStage: []string{"b.txt"}}
+	if _, _, err := gitCommit(ctx, nil, in); err == nil {
+		t.Fatal("commit with commit.gpgsign=true and no usable key must fail, proving git config is honored")
+	}
+	falseVal := false
+	in.Sign = &falseVal
+	_, out, err := gitCommit(ctx, nil, in)
+	if err != nil {
+		t.Fatalf("sign=false override should bypass signing: %v", err)
+	}
+	if out.Signed || out.SignatureStatus != "N" {
+		t.Fatalf("expected unsigned commit, got signed=%v status=%q", out.Signed, out.SignatureStatus)
+	}
+
+	// Without the config, a plain commit is unsigned and succeeds.
+	if _, err := runGit(ctx, dir, "config", "--unset", "commit.gpgsign"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "c.txt"), []byte("y\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, out, err = gitCommit(ctx, nil, commitIn{Path: dir, Message: "third", FilesToStage: []string{"c.txt"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Signed {
+		t.Fatal("expected unsigned commit without gpgsign config")
+	}
+	if out.Commit == "" {
+		t.Fatal("expected commit hash")
+	}
+}
+
+func TestStashBlameMergePush(t *testing.T) {
+	dir := setupRepo(t)
+	ctx := context.Background()
+
+	// stash push/list/pop
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("one\nTWO\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := gitStash(ctx, nil, stashIn{Path: dir, Mode: "push", Message: "wip"}); err != nil {
+		t.Fatal(err)
+	}
+	_, list, err := gitStash(ctx, nil, stashIn{Path: dir, Mode: "list"})
+	if err != nil || len(list.Entries) != 1 || !strings.Contains(list.Entries[0], "wip") {
+		t.Fatalf("stash list: %+v err=%v", list, err)
+	}
+	if _, _, err := gitStash(ctx, nil, stashIn{Path: dir, Mode: "pop"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// blame
+	_, blame, err := gitBlame(ctx, nil, blameIn{Path: dir, File: "a.txt"})
+	if err != nil || len(blame.Lines) != 2 || blame.Lines[0].Author != "Test" {
+		t.Fatalf("blame: %+v err=%v", blame, err)
+	}
+
+	// merge conflict surfaces as a structured result, not an error
+	if _, _, err := gitCheckout(ctx, nil, checkoutIn{Path: dir, Target: "side", CreateBranch: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("side\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := gitCommit(ctx, nil, commitIn{Path: dir, Message: "side", FilesToStage: []string{"a.txt"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := gitCheckout(ctx, nil, checkoutIn{Path: dir, Target: "main"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := gitCommit(ctx, nil, commitIn{Path: dir, Message: "main2", FilesToStage: []string{"a.txt"}}); err != nil {
+		t.Fatal(err)
+	}
+	_, merge, err := gitMerge(ctx, nil, mergeIn{Path: dir, Branch: "side"})
+	if err != nil {
+		t.Fatalf("conflicted merge must not be an error: %v", err)
+	}
+	if merge.Success || !merge.Conflicts || len(merge.ConflictedFiles) != 1 {
+		t.Fatalf("merge: %+v", merge)
+	}
+	if _, _, err := gitMerge(ctx, nil, mergeIn{Path: dir, Abort: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	// push to a local bare remote
+	bare := filepath.Join(t.TempDir(), "remote.git")
+	if _, err := runGit(ctx, ".", "init", "--bare", bare); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := gitRemote(ctx, nil, remoteIn{Path: dir, Mode: "add", Name: "origin", URL: bare}); err != nil {
+		t.Fatal(err)
+	}
+	_, push, err := gitPush(ctx, nil, pushIn{Path: dir, Branch: "main", SetUpstream: true})
+	if err != nil || !push.Success {
+		t.Fatalf("push: %+v err=%v", push, err)
+	}
+}
+
+func TestBranchModes(t *testing.T) {
+	dir := setupRepo(t)
+	ctx := context.Background()
+
+	if _, _, err := gitBranch(ctx, nil, branchIn{Path: dir, Mode: "create", BranchName: "feature"}); err != nil {
+		t.Fatal(err)
+	}
+	_, list, err := gitBranch(ctx, nil, branchIn{Path: dir, Mode: "list"})
+	if err != nil || len(list.Branches) != 2 {
+		t.Fatalf("branch list: %+v err=%v", list, err)
+	}
+	var feat *branchInfo
+	for i, b := range list.Branches {
+		if b.Name == "feature" {
+			feat = &list.Branches[i]
+		}
+		if b.Name == "main" && !b.Current {
+			t.Fatal("main should be marked current")
+		}
+	}
+	if feat == nil || feat.CommitHash == "" {
+		t.Fatalf("feature branch missing hash: %+v", list.Branches)
+	}
+	if _, cur, err := gitBranch(ctx, nil, branchIn{Path: dir, Mode: "show-current"}); err != nil || cur.CurrentBranch != "main" {
+		t.Fatalf("show-current: %q err=%v", cur.CurrentBranch, err)
+	}
+	if _, _, err := gitBranch(ctx, nil, branchIn{Path: dir, Mode: "rename", BranchName: "feature", NewBranchName: "feat2"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := gitBranch(ctx, nil, branchIn{Path: dir, Mode: "delete", BranchName: "feat2", Force: true}); err != nil {
+		t.Fatal(err)
+	}
+	_, list, _ = gitBranch(ctx, nil, branchIn{Path: dir, Mode: "list"})
+	if len(list.Branches) != 1 {
+		t.Fatalf("after delete: %+v", list.Branches)
+	}
+}
+
+func TestReadOnlyMode(t *testing.T) {
+	dir := setupRepo(t)
+	ctx := context.Background()
+	t.Setenv("GIT_MCP_READ_ONLY", "true")
+
+	// Read modes still work.
+	if _, _, err := gitBranch(ctx, nil, branchIn{Path: dir, Mode: "list"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := gitStash(ctx, nil, stashIn{Path: dir, Mode: "list"}); err != nil {
+		t.Fatal(err)
+	}
+	// Mutating modes are rejected.
+	if _, _, err := gitBranch(ctx, nil, branchIn{Path: dir, Mode: "create", BranchName: "x"}); err == nil {
+		t.Fatal("branch create must be rejected in read-only mode")
+	}
+	if _, _, err := gitStash(ctx, nil, stashIn{Path: dir, Mode: "push"}); err == nil {
+		t.Fatal("stash push must be rejected in read-only mode")
+	}
+	if _, _, err := gitRemote(ctx, nil, remoteIn{Path: dir, Mode: "add", Name: "o", URL: "u"}); err == nil {
+		t.Fatal("remote add must be rejected in read-only mode")
+	}
+	if _, _, err := gitTag(ctx, nil, tagIn{Path: dir, Mode: "create", TagName: "v1"}); err == nil {
+		t.Fatal("tag create must be rejected in read-only mode")
+	}
+	if _, _, err := gitBranch(ctx, nil, branchIn{Path: dir, Mode: "show-current"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFlagInjectionRejected(t *testing.T) {
+	dir := setupRepo(t)
+	if _, _, err := gitCheckout(context.Background(), nil, checkoutIn{Path: dir, Target: "--upload-pack=x"}); err == nil {
+		t.Fatal("branch starting with '-' must be rejected")
+	}
+	if _, _, err := gitAdd(context.Background(), nil, addIn{Path: dir, Files: []string{"--evil"}}); err == nil {
+		t.Fatal("file starting with '-' must be rejected")
+	}
+}
