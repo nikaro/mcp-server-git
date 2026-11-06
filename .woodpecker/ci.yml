@@ -6,13 +6,10 @@ when:
 
 steps:
   test:
-    image: docker.io/node:26
-    environment:
-      PNPM_HOME: /root/.local/share/pnpm
+    image: docker.io/golang:1.26
     commands:
-      - export PATH="$PNPM_HOME/bin:$PATH"
-      - npx -y get-pnpm
-      - pnpm install --frozen-lockfile
-      - pnpm run check
-      - pnpm run lint
-      - pnpm test
+      - go mod tidy
+      - git diff --exit-code go.mod go.sum
+      - go vet ./...
+      - go test ./...
+      - go build -o git-mcp-server .
