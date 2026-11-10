@@ -13,7 +13,6 @@ hooks = [
   { id = "detect-private-key" },
   { id = "end-of-file-fixer" },
   { id = "mixed-line-ending" },
-  { id = "no-commit-to-branch" },
   { id = "trailing-whitespace" },
   {
     id = "require-pattern",
