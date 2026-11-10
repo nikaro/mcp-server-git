@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // commandTimeout bounds a single git invocation. Generous because signing
@@ -66,6 +68,125 @@ func runGitFull(ctx context.Context, dir string, args ...string) (stdout, stderr
 	return outBuf.String(), errBuf.String(), fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
 }
 
+// binds holds the path translations (--bind / GIT_MCP_BIND): the server runs
+// where the repositories actually live, while the calling agent may see them
+// under different, container-mounted paths. Tool input paths are mapped
+// container→host before any git invocation, so the agent can use its own view
+// of the filesystem.
+//
+// NOTE: only input paths are translated; tool output (git stdout, structured
+// results) is never rewritten host→container. Ceiling: git run inside a work
+// tree prints repo-relative paths, so outputs are mount-agnostic today; error
+// text may echo host-side paths, which still works when echoed back since
+// unmapped paths pass through. If output rewriting becomes needed, reverse-map
+// bindTo→bindFrom at the runGitFull return site — skip diff/blame *content*,
+// where the literal host path can legitimately appear as data.
+var binds []pathBind
+
+type pathBind struct{ from, to string }
+
+// setBind adds path translations. specs is a comma-separated list of mounts,
+// each "/container[:/host]"; when a host side is omitted it defaults to the
+// work-tree root of the server's working directory (the typical case: the
+// agent mounts exactly the repository the server was started in).
+func setBind(specs string) error {
+	for _, spec := range strings.Split(specs, ",") {
+		spec = strings.TrimSpace(spec)
+		if spec == "" {
+			continue
+		}
+		if err := setBindOne(spec); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// setBindOne adds a single "/container[:/host]" mount.
+func setBindOne(spec string) error {
+	container, host, hasHost := strings.Cut(spec, ":")
+	if container == "" {
+		return fmt.Errorf("invalid --bind %q: empty container path", spec)
+	}
+	// The container side is the agent's mount point: it must already be
+	// absolute, relative paths cannot be resolved in the agent's filesystem.
+	container, err := expandHome(container)
+	if err != nil {
+		return fmt.Errorf("invalid --bind %q: %w", spec, err)
+	}
+	if !filepath.IsAbs(container) {
+		return fmt.Errorf("invalid --bind %q: container path must be absolute", spec)
+	}
+	if container, err = filepath.Abs(container); err != nil {
+		return fmt.Errorf("invalid --bind %q: %w", spec, err)
+	}
+	switch {
+	case hasHost && host != "":
+		if host, err = expandHome(host); err != nil {
+			return fmt.Errorf("invalid --bind %q: %w", spec, err)
+		}
+		if host, err = filepath.Abs(host); err != nil {
+			return fmt.Errorf("invalid --bind %q: %w", spec, err)
+		}
+	default:
+		root, err := runGit(context.Background(), "", "rev-parse", "--show-toplevel")
+		if err == nil {
+			host = strings.TrimSpace(root)
+		} else {
+			// Not inside a repository: fall back to the working directory
+			// itself; the per-call work-tree validation then reports why a
+			// mapped path is unusable.
+			host, _ = os.Getwd()
+		}
+	}
+	binds = append(binds, pathBind{from: container, to: host})
+	return nil
+}
+
+// serverOptions builds the MCP server options. When path translation is
+// active, the instructions announce it so the agent knows to just use its own
+// paths. Only agent-side mount points are named: the instructions reach the
+// agent's context and must not leak host-side paths.
+func serverOptions() *mcp.ServerOptions {
+	opts := &mcp.ServerOptions{}
+	if len(binds) > 0 {
+		roots := make([]string, 0, len(binds))
+		for _, b := range binds {
+			roots = append(roots, b.from)
+		}
+		// Multi-line on purpose: clients like pi render the first line alone
+		// as the server summary in their system prompt.
+		opts.Instructions = "Git MCP server; tool path arguments are transparently translated from the agent's view of the filesystem to the host view.\n" +
+			"Mount points: " + strings.Join(roots, ", ") +
+			". Always pass paths as you see them; host-side paths are not exposed."
+	}
+	return opts
+}
+
+// translatePath maps an absolute path from the agent's view onto the host
+// view. Paths outside every bound mount pass through unchanged, so host-side
+// paths keep working when no mount applies to them.
+func translatePath(abs string) string {
+	for _, b := range binds {
+		if abs == b.from || strings.HasPrefix(abs, b.from+string(filepath.Separator)) {
+			return b.to + abs[len(b.from):]
+		}
+	}
+	return abs
+}
+
+// expandHome resolves a leading ~ to the user's home directory.
+func expandHome(p string) (string, error) {
+	if p == "~" || strings.HasPrefix(p, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		p = filepath.Join(home, strings.TrimPrefix(p, "~"))
+	}
+	return p, nil
+}
+
 // resolveRepo validates path as a git work tree and returns its root, so a
 // subdirectory of the repo works. When GIT_MCP_ALLOWED_ROOTS is set
 // (os.PathListSeparator-separated), the root must lie within one of them.
@@ -77,6 +198,7 @@ func resolveRepo(path string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("resolve path: %w", err)
 	}
+	abs = translatePath(abs)
 	root, err := runGit(context.Background(), abs, "rev-parse", "--show-toplevel")
 	if err != nil {
 		return "", fmt.Errorf("%s is not a git work tree: %w", path, err)

@@ -9,10 +9,16 @@
 // Setting GIT_MCP_READ_ONLY=true registers only read-only tools: the
 // write-only tools are not exposed at all, and the mode-based tools
 // (git_branch, git_remote, git_tag, git_stash) reject mutating modes.
+//
+// When the calling agent runs in a container that mounts the project under a
+// different path (e.g. /workspace vs ~/Developer/myproject on the host),
+// --bind /workspace:~/Developer/myproject (or GIT_MCP_BIND) translates tool
+// input paths so the agent can always use its own view of the filesystem.
 package main
 
 import (
 	"context"
+	"flag"
 	"log"
 	"os"
 
@@ -29,10 +35,19 @@ func readOnly() *mcp.ToolAnnotations {
 }
 
 func main() {
+	bind := flag.String("bind", os.Getenv("GIT_MCP_BIND"),
+		"translate agent paths to host paths, comma-separated mounts: "+
+			"/container/path[:/host/path][,...]; the host side defaults to the "+
+			"work-tree root of the current directory")
+	flag.Parse()
+	if err := setBind(*bind); err != nil {
+		log.Fatal(err)
+	}
+
 	server := mcp.NewServer(&mcp.Implementation{
 		Name:    serverName,
 		Version: serverVersion,
-	}, nil)
+	}, serverOptions())
 
 	// Read-only tools.
 	mcp.AddTool(server, &mcp.Tool{

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"strings"
 
@@ -15,11 +16,17 @@ type initIn struct {
 }
 
 func gitInit(ctx context.Context, req *mcp.CallToolRequest, in initIn) (*mcp.CallToolResult, textOut, error) {
+	// The target is not a repository yet, so it cannot go through resolveRepo;
+	// only the container→host path translation applies.
+	target, err := filepath.Abs(in.Path)
+	if err != nil {
+		return nil, textOut{}, fmt.Errorf("resolve path: %w", err)
+	}
 	args := []string{"init"}
 	if in.Bare {
 		args = append(args, "--bare")
 	}
-	args = append(args, in.Path)
+	args = append(args, translatePath(target))
 	out, err := runGit(ctx, ".", args...)
 	if err != nil {
 		return nil, textOut{}, err

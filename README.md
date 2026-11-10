@@ -93,9 +93,47 @@ to the work-tree root).
 | ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------- |
 | `GIT_MCP_ALLOWED_ROOTS` | `os.PathListSeparator`-separated allow-list of repository roots; when set, any repo outside it is rejected                                                                                    | unset (all repos allowed) |
 | `GIT_MCP_READ_ONLY`     | `true`/`1`/`yes`: expose only read-only tools. Write-only tools (`git_commit`, `git_push`, ...) are not registered, and `git_branch`/`git_remote`/`git_tag`/`git_stash` reject mutating modes | unset (all tools)         |
+| `GIT_MCP_BIND`          | `--bind` flag equivalent: `/container/path[:/host/path]` path translation, see [Path binding](#path-binding)                                                                                  | unset (no translation)    |
 
 The server inherits the process environment, so agent sockets and GPG home
 directories are passed through to git.
+
+### Path binding
+
+When the calling agent runs in a container that mounts the project under a
+different path than the host (where this server executes), set a binding so
+every tool input path is translated transparently — no per-tool instructions to
+the agent needed:
+
+```json
+{
+  "mcpServers": {
+    "git": {
+      "command": "/path/to/git-mcp-server",
+      "args": ["--bind", "/workspace:~/Developer/myproject"],
+      "env": { "GIT_MCP_ALLOWED_ROOTS": "/home/me" }
+    }
+  }
+}
+```
+
+The value is a comma-separated list of mounts, each
+`/container/path[:/host/path]` (also via the `GIT_MCP_BIND` variable), so
+several mounted repositories can share one server:
+
+```bash
+git-mcp-server --bind "/workspace:~/Developer/myproject,/other-mnt:~/work/other"
+```
+
+The container side is the path space the agent sees and must be absolute; `~`
+expands to the home directory on both sides. When the host side is omitted, it
+defaults to the work-tree root of the server's working directory — start the
+server from the repository and `--bind /workspace` is enough. Paths outside
+every bound mount pass through unchanged, so host-side paths keep working too.
+When a binding is active, the server announces the translation (naming only
+agent-side mount points) in its MCP `instructions` so the agent knows to just
+use its own paths. `GIT_MCP_ALLOWED_ROOTS` is applied _after_ translation, i.e.
+it lists host-side roots.
 
 ## Testing
 

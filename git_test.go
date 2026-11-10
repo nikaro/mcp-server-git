@@ -231,3 +231,97 @@ func TestFlagInjectionRejected(t *testing.T) {
 		t.Fatal("file starting with '-' must be rejected")
 	}
 }
+
+// withBind installs a bind mapping and restores the unset state afterwards.
+func withBind(t *testing.T, spec string) {
+	t.Helper()
+	if err := setBind(spec); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { binds = nil })
+}
+
+func TestBindTranslatesContainerPaths(t *testing.T) {
+	repo := setupRepo(t)
+	ctx := context.Background()
+	withBind(t, "/workspace-mnt:"+repo)
+
+	// Multiple mounts: a comma-separated spec registers each mount point,
+	// all mapping onto the same work tree here.
+	withBind(t, "/second-mnt:"+repo+",/third-mnt:"+repo)
+	if _, _, err := gitStatus(ctx, nil, statusIn{Path: "/second-mnt"}); err != nil {
+		t.Fatalf("status via second mount: %v", err)
+	}
+	if got := translatePath("/third-mnt/x"); got != filepath.Join(repo, "x") {
+		t.Fatalf("third mount: got %q", got)
+	}
+
+	// The whole flow: a path under the agent's mount resolves, maps onto the
+	// host work tree and succeeds without the mount existing locally.
+	if err := os.Mkdir(filepath.Join(repo, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := gitStatus(ctx, nil, statusIn{Path: "/workspace-mnt/sub"}); err != nil {
+		t.Fatalf("status via bound container path: %v", err)
+	}
+	if _, _, err := gitStatus(ctx, nil, statusIn{Path: "/workspace-mnt"}); err != nil {
+		t.Fatalf("status via mount root: %v", err)
+	}
+	// Prefix boundaries: a sibling directory name must not be swallowed.
+	if got := translatePath("/workspace-mntfoo"); got != "/workspace-mntfoo" {
+		t.Fatalf("prefix confusion: got %q", got)
+	}
+	// Paths outside the mount pass through untouched.
+	if got := translatePath("/opt/other"); got != "/opt/other" {
+		t.Fatalf("passthrough: got %q", got)
+	}
+}
+
+func TestBindDefaultHostSide(t *testing.T) {
+	repo := setupRepo(t)
+	t.Chdir(repo)
+	withBind(t, "/workspace-mnt")
+
+	if len(binds) != 1 {
+		t.Fatalf("expected one mount, got %d", len(binds))
+	}
+	// rev-parse may report the symlink-resolved form, compare canonical.
+	want, err := filepath.EvalSymlinks(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := filepath.EvalSymlinks(binds[0].to)
+	if err != nil {
+		t.Fatalf("default host side %q: %v", binds[0].to, err)
+	}
+	if got != want {
+		t.Fatalf("default host side = %q, want %q", got, want)
+	}
+}
+
+func TestBindInvalidSpec(t *testing.T) {
+	for _, spec := range []string{"relative/path:/tmp", ":/tmp", ":"} {
+		if err := setBind(spec); err == nil {
+			t.Fatalf("setBind(%q) must fail", spec)
+		}
+	}
+}
+
+func TestBindServerInstructions(t *testing.T) {
+	// Without mounts, no instructions are advertised.
+	opts := serverOptions()
+	if opts != nil && opts.Instructions != "" {
+		t.Fatalf("no mounts configured, got instructions %q", opts.Instructions)
+	}
+
+	repo := setupRepo(t)
+	withBind(t, "/workspace-mnt:"+repo+",/second-mnt:"+repo)
+	in := serverOptions().Instructions
+	if !strings.Contains(in, "/workspace-mnt") || !strings.Contains(in, "/second-mnt") {
+		t.Fatalf("instructions must name the agent-side mounts: %q", in)
+	}
+	// The instructions reach the agent's context: host-side paths must stay out.
+	if strings.Contains(in, repo) {
+		t.Fatalf("instructions must not expose host-side paths: %q", in)
+	}
+}
