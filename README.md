@@ -93,11 +93,11 @@ to the work-tree root).
 
 ## Configuration
 
-| Variable                | Description                                                                                                                                                                                   | Default                   |
-| ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------- |
-| `GIT_MCP_ALLOWED_ROOTS` | `os.PathListSeparator`-separated allow-list of repository roots; when set, any repo outside it is rejected                                                                                    | unset (all repos allowed) |
-| `GIT_MCP_READ_ONLY`     | `true`/`1`/`yes`: expose only read-only tools. Write-only tools (`git_commit`, `git_push`, ...) are not registered, and `git_branch`/`git_remote`/`git_tag`/`git_stash` reject mutating modes | unset (all tools)         |
-| `GIT_MCP_BIND`          | `--bind` flag equivalent: `/container/path[:/host/path]` path translation, see [Path binding](#path-binding)                                                                                  | unset (no translation)    |
+| Variable                | Description                                                                                                                                                                                                                  | Default                   |
+| ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------- |
+| `GIT_MCP_ALLOWED_ROOTS` | `os.PathListSeparator`-separated allow-list of repository roots; when set, any repo outside it is rejected, as is any `git_init`/`git_clone` destination outside it                                                          | unset (all repos allowed) |
+| `GIT_MCP_READ_ONLY`     | `true`/`1`/`yes`: expose only read-only tools. Write-only tools (`git_commit`, `git_push`, ...) are not registered, and the mode-based tools reject mutating modes                                                           | unset (all tools)         |
+| `GIT_MCP_BIND`          | `--bind` flag equivalent: `/container/path[:/host/path]` path translation, see [Path binding](#path-binding). When set, `git_init`/`git_clone` destinations must land inside a mount so the caller can reach what it created | unset (no translation)    |
 
 The server inherits the process environment, so agent sockets and GPG home
 directories are passed through to git.

@@ -23,11 +23,15 @@ func gitInit(ctx context.Context, req *mcp.CallToolRequest, in initIn) (*mcp.Cal
 	if err != nil {
 		return nil, textOut{}, fmt.Errorf("resolve path: %w", err)
 	}
+	dest := translatePath(target)
+	if err := checkDestination(dest); err != nil {
+		return nil, textOut{}, err
+	}
 	args := []string{"init"}
 	if in.Bare {
 		args = append(args, "--bare")
 	}
-	args = append(args, translatePath(target))
+	args = append(args, dest)
 	out, err := runGit(ctx, ".", args...)
 	if err != nil {
 		return nil, textOut{}, err
@@ -66,7 +70,11 @@ func gitClone(ctx context.Context, req *mcp.CallToolRequest, in cloneIn) (*mcp.C
 	if in.Branch != "" {
 		args = append(args, "--branch", in.Branch)
 	}
-	args = append(args, in.URL, translatePath(target))
+	dest := translatePath(target)
+	if err := checkDestination(dest); err != nil {
+		return nil, textOut{}, err
+	}
+	args = append(args, in.URL, dest)
 	// clone reports its progress on stderr.
 	stdout, stderr, err := runGitFull(ctx, ".", args...)
 	if err != nil {

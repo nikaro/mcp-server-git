@@ -175,6 +175,41 @@ func translatePath(abs string) string {
 	return abs
 }
 
+// checkDestination validates where init and clone may create a repository.
+// Two constraints apply to the host-side destination: with bind mounts
+// configured (an agent running behind a container), it must land inside one
+// of them or the caller would create a repository its file tools can never
+// see; with GIT_MCP_ALLOWED_ROOTS set, it must additionally stay inside the
+// sandbox. Repositories created elsewhere cannot be operated on by
+// resolveRepo-bound tools anyway.
+func checkDestination(dest string) error {
+	if len(binds) > 0 {
+		visible := false
+		for _, b := range binds {
+			if dest == b.to || strings.HasPrefix(dest, b.to+string(filepath.Separator)) {
+				visible = true
+				break
+			}
+		}
+		if !visible {
+			return fmt.Errorf("destination %s is outside the mounts visible to the caller (GIT_MCP_BIND)", dest)
+		}
+	}
+	if allowed := os.Getenv("GIT_MCP_ALLOWED_ROOTS"); allowed != "" {
+		for _, a := range filepath.SplitList(allowed) {
+			aAbs, err := filepath.Abs(a)
+			if err != nil {
+				continue
+			}
+			if dest == aAbs || strings.HasPrefix(dest, aAbs+string(os.PathSeparator)) {
+				return nil
+			}
+		}
+		return fmt.Errorf("destination %s is outside GIT_MCP_ALLOWED_ROOTS", dest)
+	}
+	return nil
+}
+
 // expandHome resolves a leading ~ to the user's home directory.
 func expandHome(p string) (string, error) {
 	if p == "~" || strings.HasPrefix(p, "~/") {

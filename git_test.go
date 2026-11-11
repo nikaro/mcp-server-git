@@ -307,6 +307,39 @@ func TestCherryPick(t *testing.T) {
 	}
 }
 
+func TestDestinationChecks(t *testing.T) {
+	ctx := context.Background()
+
+	// Unrestricted: any destination works.
+	if _, _, err := gitInit(ctx, nil, initIn{Path: filepath.Join(t.TempDir(), "r")}); err != nil {
+		t.Fatal(err)
+	}
+	// GIT_MCP_ALLOWED_ROOTS constrains init and clone destinations. The
+	// source repo is valid so a rejection can only come from the check.
+	root := t.TempDir()
+	src := setupRepo(t)
+	t.Setenv("GIT_MCP_ALLOWED_ROOTS", root)
+	if _, _, err := gitInit(ctx, nil, initIn{Path: filepath.Join(t.TempDir(), "r")}); err == nil {
+		t.Fatal("init outside GIT_MCP_ALLOWED_ROOTS must fail")
+	}
+	if _, _, err := gitInit(ctx, nil, initIn{Path: filepath.Join(root, "r")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := gitClone(ctx, nil, cloneIn{Path: filepath.Join(t.TempDir(), "c"), URL: src}); err == nil {
+		t.Fatal("clone outside GIT_MCP_ALLOWED_ROOTS must fail")
+	}
+	// Bind mounts make invisible destinations fail, visible ones pass.
+	t.Setenv("GIT_MCP_ALLOWED_ROOTS", "")
+	repo := setupRepo(t)
+	withBind(t, "/workspace-mnt:"+repo)
+	if _, _, err := gitClone(ctx, nil, cloneIn{Path: filepath.Join(t.TempDir(), "c"), URL: repo}); err == nil {
+		t.Fatal("clone outside the visible mounts must fail")
+	}
+	if _, _, err := gitClone(ctx, nil, cloneIn{Path: filepath.Join(repo, "c"), URL: src}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestBranchModes(t *testing.T) {
 	dir := setupRepo(t)
 	ctx := context.Background()

@@ -104,11 +104,11 @@ func main() {
 		// Write-only tools: not registered at all in read-only mode.
 		mcp.AddTool(server, &mcp.Tool{
 			Name:        "git_init",
-			Description: "Initialize a new repository at path (bare=true for a bare repo).",
+			Description: `Initialize a new repository at path (bare=true for a bare repo). Destinations must stay inside the visible mounts (GIT_MCP_BIND) and inside GIT_MCP_ALLOWED_ROOTS when set, so the caller can see and reach what it creates.`,
 		}, gitInit)
 		mcp.AddTool(server, &mcp.Tool{
 			Name:        "git_clone",
-			Description: "Clone url into path (the destination directory, created by the command). bare=true for a bare repo, depth for a shallow clone, branch to check out that branch instead of the remote HEAD.",
+			Description: `Clone url into path (the destination directory, created by the command). bare=true for a bare repo, depth for a shallow clone, branch to check out that branch instead of the remote HEAD. Destinations must stay inside the visible mounts (GIT_MCP_BIND) and inside GIT_MCP_ALLOWED_ROOTS when set, so the caller can see and reach what it clones.`,
 		}, gitClone)
 		mcp.AddTool(server, &mcp.Tool{
 			Name:        "git_add",
