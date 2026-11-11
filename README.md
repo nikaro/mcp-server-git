@@ -81,8 +81,9 @@ One tool per git subcommand; operations within a subcommand are selected with a
   `allowEmpty`, `noVerify`, `authorName`/`authorEmail`, `filesToStage`),
   `git_checkout` (`target`, `createBranch`, `track`, `force`, `paths`),
   `git_merge` (`branch`, `abort`, `noFastForward`, `squash`, `strategy`,
-  `message`, `sign`), `git_reset` (`mode`=soft|mixed|hard|merge|keep, `target`),
-  `git_push`, `git_pull`, `git_fetch`
+  `message`, `sign`), `git_rebase` (`target`, `onto`, `abort`, `continue`),
+  `git_reset` (`mode`=soft|mixed|hard|merge|keep, `target`), `git_push`,
+  `git_pull`, `git_fetch`
 
 All tools take a `path` pointing anywhere inside the repository (it is resolved
 to the work-tree root).

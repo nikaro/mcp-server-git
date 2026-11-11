@@ -154,6 +154,73 @@ func TestStashBlameMergePush(t *testing.T) {
 	}
 }
 
+func TestRebase(t *testing.T) {
+	dir := setupRepo(t)
+	ctx := context.Background()
+
+	// Diverge main and side with a conflicting edit to the same line.
+	if _, _, err := gitCheckout(ctx, nil, checkoutIn{Path: dir, Target: "side", CreateBranch: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("side\ntwo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := gitCommit(ctx, nil, commitIn{Path: dir, Message: "side", FilesToStage: []string{"a.txt"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := gitCheckout(ctx, nil, checkoutIn{Path: dir, Target: "main"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("main\ntwo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := gitCommit(ctx, nil, commitIn{Path: dir, Message: "main2", FilesToStage: []string{"a.txt"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Conflicted rebase surfaces as a structured result, not an error.
+	if _, _, err := gitCheckout(ctx, nil, checkoutIn{Path: dir, Target: "side"}); err != nil {
+		t.Fatal(err)
+	}
+	_, rebase, err := gitRebase(ctx, nil, rebaseIn{Path: dir, Target: "main"})
+	if err != nil {
+		t.Fatalf("conflicted rebase must not be an error: %v", err)
+	}
+	if rebase.Success || !rebase.Conflicts || len(rebase.ConflictedFiles) != 1 {
+		t.Fatalf("rebase: %+v", rebase)
+	}
+
+	// Abort resets the branch to its pre-rebase state.
+	if _, _, err := gitRebase(ctx, nil, rebaseIn{Path: dir, Abort: true}); err != nil {
+		t.Fatal(err)
+	}
+	status, err := runGit(ctx, dir, "status", "--porcelain")
+	if err != nil || status != "" {
+		t.Fatalf("post-abort status: %q err=%v", status, err)
+	}
+
+	// Resume flow: rebase again, stage the resolved file, then continue=true.
+	if _, _, err := gitRebase(ctx, nil, rebaseIn{Path: dir, Target: "main"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("resolved\ntwo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := gitAdd(ctx, nil, addIn{Path: dir, Files: []string{"a.txt"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := gitRebase(ctx, nil, rebaseIn{Path: dir, Continue: true}); err != nil {
+		t.Fatal(err)
+	}
+	log, err := runGit(ctx, dir, "log", "--oneline")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(log, "main2") || !strings.Contains(log, "side") {
+		t.Fatalf("expected side replayed on main: %s", log)
+	}
+}
+
 func TestBranchModes(t *testing.T) {
 	dir := setupRepo(t)
 	ctx := context.Background()

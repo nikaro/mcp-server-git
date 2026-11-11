@@ -124,6 +124,10 @@ Signing: by default NO signing flag is passed, so git's own config decides (comm
 			Description: `Merge a branch. abort=true runs 'git merge --abort'. On conflicts the result has success=false, conflicts=true and the conflicted file list (not an error). Merge commits follow the same signing policy as git_commit (config by default, sign= overrides).`,
 		}, gitMerge)
 		mcp.AddTool(server, &mcp.Tool{
+			Name:        "git_rebase",
+			Description: `Rebase the current branch onto target (e.g. main or origin/main); onto rebases --onto a different base. On conflicts the result has success=false, conflicts=true and the conflicted file list (not an error). abort=true runs 'git rebase --abort'; continue=true resumes once resolved conflicts are staged.`,
+		}, gitRebase)
+		mcp.AddTool(server, &mcp.Tool{
 			Name:        "git_reset",
 			Description: "Reset the index/working tree: mode is soft|mixed|hard|merge|keep, target defaults to HEAD.",
 		}, gitReset)

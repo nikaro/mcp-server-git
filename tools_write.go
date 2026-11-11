@@ -403,6 +403,70 @@ func gitMerge(ctx context.Context, req *mcp.CallToolRequest, in mergeIn) (*mcp.C
 	return nil, out, nil
 }
 
+type rebaseIn struct {
+	Path     string `json:"path"`
+	Target   string `json:"target,omitempty"` // upstream to rebase onto; ignored by abort/continue
+	Onto     string `json:"onto,omitempty"`   // rebases --onto a different base
+	Abort    bool   `json:"abort,omitempty"`
+	Continue bool   `json:"continue,omitempty"`
+}
+
+type rebaseOut struct {
+	Success         bool     `json:"success"`
+	Conflicts       bool     `json:"conflicts"`
+	ConflictedFiles []string `json:"conflictedFiles,omitempty"`
+	Message         string   `json:"message"`
+}
+
+func gitRebase(ctx context.Context, req *mcp.CallToolRequest, in rebaseIn) (*mcp.CallToolResult, rebaseOut, error) {
+	root, err := resolveRepo(in.Path)
+	if err != nil {
+		return nil, rebaseOut{}, err
+	}
+	resuming := in.Abort || in.Continue
+	// Rebase --continue replays the commit with an editor prompt for its
+	// message; force the editor to a no-op so the original message is
+	// reused unchanged instead of blocking on (or failing without) a TTY.
+	args := []string{"-c", "core.editor=true", "rebase"}
+	if in.Abort {
+		args = append(args, "--abort")
+	} else if in.Continue {
+		args = append(args, "--continue")
+	} else {
+		if err := rejectFlag("target", in.Target); err != nil {
+			return nil, rebaseOut{}, err
+		}
+		if in.Onto != "" {
+			args = append(args, "--onto", in.Onto)
+		}
+		args = append(args, in.Target)
+	}
+	stdout, stderr, err := runGitFull(ctx, root, args...)
+	combined := stdout + stderr
+	if err != nil {
+		// A rebase that stops on conflicts exits non-zero; that is a
+		// result, not a failure — surface the conflicted files for the
+		// model to act on (stage resolved files, then continue=true).
+		if !resuming && strings.Contains(combined, "CONFLICT") {
+			files, _ := runGit(ctx, root, "diff", "--name-only", "--diff-filter=U")
+			var conflicted []string
+			for _, f := range strings.Split(files, "\n") {
+				if f = strings.TrimSpace(f); f != "" {
+					conflicted = append(conflicted, f)
+				}
+			}
+			return nil, rebaseOut{
+				Success:         false,
+				Conflicts:       true,
+				ConflictedFiles: conflicted,
+				Message:         strings.TrimSpace(combined),
+			}, nil
+		}
+		return nil, rebaseOut{}, err
+	}
+	return nil, rebaseOut{Success: true, Message: strings.TrimSpace(combined)}, nil
+}
+
 type resetIn struct {
 	Path   string `json:"path"`
 	Mode   string `json:"mode"` // soft | mixed | hard | merge | keep
