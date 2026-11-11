@@ -645,3 +645,117 @@ func TestBindServerInstructions(t *testing.T) {
 		t.Fatalf("instructions must not expose host-side paths: %q", in)
 	}
 }
+
+// TestTagMergePullNoEditor: git tag -a/-s without -m, a non-fast-forward git
+// merge and a non-fast-forward git pull all prompt for a message in an
+// editor; without a TTY that blocks or fails. The server must no-op the
+// editor (core.editor=true, like the sequencer tools) so git falls back to
+// its default message, and annotated/sign tag creation must require a
+// message up front.
+func TestTagMergePullNoEditor(t *testing.T) {
+	dir := setupRepo(t)
+	ctx := context.Background()
+	// A repo-level editor that fails if git ever launches it; the server's
+	// core.editor=true must override it for every command below.
+	if _, err := runGit(ctx, dir, "config", "core.editor", "false"); err != nil {
+		t.Fatal(err)
+	}
+
+	_, _, err := gitTag(ctx, nil, tagIn{Path: dir, Mode: "create", TagName: "v1", Annotated: true})
+	if err == nil || !strings.Contains(err.Error(), "message is required") {
+		t.Fatalf("annotated create without a message must fail fast, got %v", err)
+	}
+	if _, _, err := gitTag(ctx, nil, tagIn{Path: dir, Mode: "create", TagName: "v1", Annotated: true, Message: "release v1"}); err != nil {
+		t.Fatalf("annotated create with a message must not open an editor: %v", err)
+	}
+	out, err := runGit(ctx, dir, "tag", "-l", "--format=%(objecttype) %(subject)", "v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "tag release v1") {
+		t.Fatalf("expected annotated tag object with message, got %q", out)
+	}
+
+	// Diverge main and side so merging cannot fast-forward; without -m git
+	// would launch the (failing) editor.
+	if _, _, err := gitCheckout(ctx, nil, checkoutIn{Path: dir, Target: "side", CreateBranch: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "s.txt"), []byte("s\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := gitCommit(ctx, nil, commitIn{Path: dir, Message: "side", FilesToStage: []string{"s.txt"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := gitCheckout(ctx, nil, checkoutIn{Path: dir, Target: "main"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "m.txt"), []byte("m\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := gitCommit(ctx, nil, commitIn{Path: dir, Message: "main2", FilesToStage: []string{"m.txt"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := gitMerge(ctx, nil, mergeIn{Path: dir, Branch: "side"}); err != nil {
+		t.Fatalf("merge without -m must keep the default message, not open an editor: %v", err)
+	}
+	msg, err := runGit(ctx, dir, "log", "-1", "--format=%s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(msg, "Merge branch 'side'") {
+		t.Fatalf("expected default merge message, got %q", msg)
+	}
+
+	// Same guarantee for a non-fast-forward pull. git >= 2.27 refuses a
+	// divergent pull without a reconcile strategy; pick merge so the editor
+	// path is what gets exercised.
+	if _, err := runGit(ctx, dir, "config", "pull.rebase", "false"); err != nil {
+		t.Fatal(err)
+	}
+	bare := filepath.Join(t.TempDir(), "remote.git")
+	if _, err := runGit(ctx, ".", "init", "--bare", "-b", "main", bare); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := gitRemote(ctx, nil, remoteIn{Path: dir, Mode: "add", Name: "origin", URL: bare}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := gitPush(ctx, nil, pushIn{Path: dir, Branch: "main"}); err != nil {
+		t.Fatal(err)
+	}
+	clone := filepath.Join(t.TempDir(), "clone")
+	if _, err := runGit(ctx, ".", "clone", bare, clone); err != nil {
+		t.Fatal(err)
+	}
+	for _, kv := range [][2]string{{"user.name", "Test"}, {"user.email", "test@example.com"}} {
+		if _, err := runGit(ctx, clone, "config", kv[0], kv[1]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(clone, "c.txt"), []byte("c\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(ctx, clone, "add", "c.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(ctx, clone, "commit", "-m", "remote"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(ctx, clone, "push", "origin", "HEAD:main"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "d.txt"), []byte("d\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := gitCommit(ctx, nil, commitIn{Path: dir, Message: "local", FilesToStage: []string{"d.txt"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := gitPull(ctx, nil, pullIn{Path: dir, Remote: "origin", Branch: "main"}); err != nil {
+		t.Fatalf("pull without -m must keep the default message, not open an editor: %v", err)
+	}
+	if msg, err = runGit(ctx, dir, "log", "-1", "--format=%s"); err != nil {
+		t.Fatal(err)
+	} else if !strings.Contains(msg, "Merge branch 'main'") {
+		t.Fatalf("expected default pull merge message, got %q", msg)
+	}
+}

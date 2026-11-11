@@ -94,7 +94,7 @@ func main() {
 	}, gitRemote)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "git_tag",
-		Description: "Tags: mode=list (limit caps entries) | create (tagName, commit, annotated, message, force; sign=nil lets tag.gpgsign config decide, false forces unsigned) | delete (tagName) | verify (tagName). Only read-only modes when GIT_MCP_READ_ONLY is set.",
+		Description: "Tags: mode=list (limit caps entries) | create (tagName, commit, annotated, message, force; annotated/sign=true require message; sign=nil lets tag.gpgsign config decide, false forces unsigned) | delete (tagName) | verify (tagName). Only read-only modes when GIT_MCP_READ_ONLY is set.",
 	}, gitTag)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "git_stash",

@@ -397,7 +397,10 @@ func gitMerge(ctx context.Context, req *mcp.CallToolRequest, in mergeIn) (*mcp.C
 	if err != nil {
 		return nil, mergeOut{}, err
 	}
-	args := []string{"merge"}
+	// A non-fast-forward merge without -m opens an editor for the message;
+	// no-op the editor so git keeps its default MERGE_MSG instead of
+	// blocking on (or failing without) a TTY.
+	args := []string{"-c", "core.editor=true", "merge"}
 	if in.Abort {
 		args = append(args, "--abort")
 	} else {
@@ -837,7 +840,9 @@ func gitPull(ctx context.Context, req *mcp.CallToolRequest, in pullIn) (*mcp.Cal
 	if err != nil {
 		return nil, textOut{}, err
 	}
-	args := []string{"pull"}
+	// A non-fast-forward pull opens an editor for the merge message; no-op
+	// the editor so git keeps its default message without a TTY.
+	args := []string{"-c", "core.editor=true", "pull"}
 	if in.Rebase {
 		args = append(args, "--rebase")
 	}
@@ -940,7 +945,10 @@ func gitTag(ctx context.Context, req *mcp.CallToolRequest, in tagIn) (*mcp.CallT
 		if err := rejectFlag("commit", in.Commit); err != nil {
 			return nil, textOut{}, err
 		}
-		args := []string{"tag"}
+		// -a/-s without -m opens an editor, and tag.gpgsign=true in the repo
+		// config triggers the prompt even for an unannotated create; keep the
+		// editor a no-op like the sequencer tools so creation never blocks.
+		args := []string{"-c", "core.editor=true", "tag"}
 		// Explicit sign=false must beat tag.gpgsign=true; git tag has no
 		// --no-sign, so override the config for this one command.
 		if in.Sign != nil && !*in.Sign {
@@ -951,15 +959,15 @@ func gitTag(ctx context.Context, req *mcp.CallToolRequest, in tagIn) (*mcp.CallT
 		}
 		switch {
 		case in.Sign != nil && *in.Sign:
-			args = append(args, "-s")
-			if in.Message != "" {
-				args = append(args, "-m", in.Message)
+			if in.Message == "" {
+				return nil, textOut{}, fmt.Errorf("message is required when sign=true")
 			}
+			args = append(args, "-s", "-m", in.Message)
 		case in.Annotated:
-			args = append(args, "-a")
-			if in.Message != "" {
-				args = append(args, "-m", in.Message)
+			if in.Message == "" {
+				return nil, textOut{}, fmt.Errorf("message is required when annotated=true")
 			}
+			args = append(args, "-a", "-m", in.Message)
 		}
 		args = append(args, in.TagName)
 		if in.Commit != "" {
