@@ -77,13 +77,14 @@ One tool per git subcommand; operations within a subcommand are selected with a
 - **Manage**: `git_branch` (mode=list|create|delete|rename|show-current),
   `git_remote` (list|add|remove|rename|get-url|set-url), `git_tag`
   (list|create|delete|verify), `git_stash` (list|push|pop|apply|drop|clear)
-- **Write**: `git_init`, `git_add`, `git_commit` (`message`, `sign`, `amend`,
-  `allowEmpty`, `noVerify`, `authorName`/`authorEmail`, `filesToStage`),
-  `git_checkout` (`target`, `createBranch`, `track`, `force`, `paths`),
-  `git_merge` (`branch`, `abort`, `noFastForward`, `squash`, `strategy`,
-  `message`, `sign`), `git_rebase` (`target`, `onto`, `abort`, `continue`),
-  `git_reset` (`mode`=soft|mixed|hard|merge|keep, `target`), `git_push`,
-  `git_pull`, `git_fetch`
+- **Write**: `git_init`, `git_clone` (`url`, `bare`, `depth`, `branch`),
+  `git_add`, `git_commit` (`message`, `sign`, `amend`, `allowEmpty`, `noVerify`,
+  `authorName`/`authorEmail`, `filesToStage`), `git_checkout` (`target`,
+  `createBranch`, `track`, `force`, `paths`), `git_merge` (`branch`, `abort`,
+  `noFastForward`, `squash`, `strategy`, `message`, `sign`), `git_rebase`
+  (`target`, `onto`, `abort`, `continue`), `git_reset`
+  (`mode`=soft|mixed|hard|merge|keep, `target`), `git_push`, `git_pull`,
+  `git_fetch`
 
 All tools take a `path` pointing anywhere inside the repository (it is resolved
 to the work-tree root).

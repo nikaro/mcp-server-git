@@ -107,6 +107,10 @@ func main() {
 			Description: "Initialize a new repository at path (bare=true for a bare repo).",
 		}, gitInit)
 		mcp.AddTool(server, &mcp.Tool{
+			Name:        "git_clone",
+			Description: "Clone url into path (the destination directory, created by the command). bare=true for a bare repo, depth for a shallow clone, branch to check out that branch instead of the remote HEAD.",
+		}, gitClone)
+		mcp.AddTool(server, &mcp.Tool{
 			Name:        "git_add",
 			Description: "Stage files (repo-relative paths) or everything (all=true). Returns the short status afterwards.",
 		}, gitAdd)

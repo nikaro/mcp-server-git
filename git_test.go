@@ -154,6 +154,27 @@ func TestStashBlameMergePush(t *testing.T) {
 	}
 }
 
+func TestClone(t *testing.T) {
+	src := setupRepo(t)
+	ctx := context.Background()
+
+	dst := filepath.Join(t.TempDir(), "clone")
+	if _, _, err := gitClone(ctx, nil, cloneIn{Path: dst, URL: src}); err != nil {
+		t.Fatal(err)
+	}
+	if log, err := runGit(ctx, dst, "log", "--oneline"); err != nil || !strings.Contains(log, "initial") {
+		t.Fatalf("cloned log: %q err=%v", log, err)
+	}
+
+	bare := filepath.Join(t.TempDir(), "bare.git")
+	if _, _, err := gitClone(ctx, nil, cloneIn{Path: bare, URL: src, Bare: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(ctx, bare, "rev-parse", "HEAD"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRebase(t *testing.T) {
 	dir := setupRepo(t)
 	ctx := context.Background()
@@ -296,6 +317,9 @@ func TestFlagInjectionRejected(t *testing.T) {
 	}
 	if _, _, err := gitAdd(context.Background(), nil, addIn{Path: dir, Files: []string{"--evil"}}); err == nil {
 		t.Fatal("file starting with '-' must be rejected")
+	}
+	if _, _, err := gitClone(context.Background(), nil, cloneIn{Path: filepath.Join(t.TempDir(), "c"), URL: "--upload-pack=x"}); err == nil {
+		t.Fatal("url starting with '-' must be rejected")
 	}
 }
 

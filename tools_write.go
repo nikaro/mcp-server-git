@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -32,6 +33,46 @@ func gitInit(ctx context.Context, req *mcp.CallToolRequest, in initIn) (*mcp.Cal
 		return nil, textOut{}, err
 	}
 	return nil, textOut{Output: out}, nil
+}
+
+type cloneIn struct {
+	Path   string `json:"path"` // destination directory, created by the command
+	URL    string `json:"url"`
+	Branch string `json:"branch,omitempty"` // check out this branch instead of the remote HEAD
+	Depth  int    `json:"depth,omitempty"`  // shallow clone, ignored for local path URLs
+	Bare   bool   `json:"bare,omitempty"`
+}
+
+func gitClone(ctx context.Context, req *mcp.CallToolRequest, in cloneIn) (*mcp.CallToolResult, textOut, error) {
+	if err := rejectFlag("url", in.URL); err != nil {
+		return nil, textOut{}, err
+	}
+	if err := rejectFlag("branch", in.Branch); err != nil {
+		return nil, textOut{}, err
+	}
+	// The destination is not a repository yet, so it cannot go through
+	// resolveRepo; only the container→host path translation applies.
+	target, err := filepath.Abs(in.Path)
+	if err != nil {
+		return nil, textOut{}, fmt.Errorf("resolve path: %w", err)
+	}
+	args := []string{"clone"}
+	if in.Bare {
+		args = append(args, "--bare")
+	}
+	if in.Depth > 0 {
+		args = append(args, "--depth", strconv.Itoa(in.Depth))
+	}
+	if in.Branch != "" {
+		args = append(args, "--branch", in.Branch)
+	}
+	args = append(args, in.URL, translatePath(target))
+	// clone reports its progress on stderr.
+	stdout, stderr, err := runGitFull(ctx, ".", args...)
+	if err != nil {
+		return nil, textOut{}, err
+	}
+	return nil, textOut{Output: strings.TrimSpace(stdout + stderr)}, nil
 }
 
 type addIn struct {
