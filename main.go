@@ -8,7 +8,8 @@
 //
 // Setting GIT_MCP_READ_ONLY=true registers only read-only tools: the
 // write-only tools are not exposed at all, and the mode-based tools
-// (git_branch, git_remote, git_tag, git_stash) reject mutating modes.
+// (git_branch, git_remote, git_tag, git_stash, git_worktree, git_bisect)
+// reject mutating modes.
 //
 // When the calling agent runs in a container that mounts the project under a
 // different path (e.g. /workspace vs ~/Developer/myproject on the host),
@@ -103,6 +104,10 @@ func main() {
 		Name:        "git_worktree",
 		Description: `Manage linked worktrees under .worktrees/ inside the repository (excluded from status, visible to the caller). mode=list (default, structured; paths relative to the repo root) | add (name required; branch checks out an existing branch, newBranch creates a branch (default name) optionally from startPoint) | remove (name, force=true for dirty/locked) | prune (stale entries). Only read-only mode when GIT_MCP_READ_ONLY is set.`,
 	}, gitWorktree)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "git_bisect",
+		Description: `Bisect a regression. mode=start (optionally mark bad=<rev> (default HEAD) and good=<rev>; git checks out the first candidate once both endpoints are marked) | good | bad | skip (mark rev, default HEAD, after testing it) | log | reset (end the session, back to the original branch). Test each checked-out state, mark it, repeat until the result names the first bad commit. Only log is read-only when GIT_MCP_READ_ONLY is set.`,
+	}, gitBisect)
 
 	if !readOnlyMode() {
 		// Write-only tools: not registered at all in read-only mode.

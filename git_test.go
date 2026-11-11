@@ -414,6 +414,57 @@ func TestWorktree(t *testing.T) {
 	}
 }
 
+func TestBisect(t *testing.T) {
+	dir := setupRepo(t)
+	ctx := context.Background()
+
+	// Three more commits; the middle one breaks a.txt ("BROKEN" marker).
+	edits := [][2]string{{"one\nTWO\n", "c1"}, {"one\nBROKEN\n", "c2"}, {"one\nFOUR\n", "c3"}}
+	for _, e := range edits {
+		if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte(e[0]), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := gitCommit(ctx, nil, commitIn{Path: dir, Message: e[1], FilesToStage: []string{"a.txt"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// start: HEAD is bad, the initial commit good. git checks out the first
+	// candidate; the caller tests each checked-out state and marks it until
+	// git names the first bad commit.
+	_, res, err := gitBisect(ctx, nil, bisectIn{Path: dir, Mode: "start", Bad: "HEAD", Good: "HEAD~3"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for step := 0; step < 5 && !strings.Contains(res.Output, "first bad commit"); step++ {
+		content, err := runGit(ctx, dir, "show", "HEAD:a.txt")
+		if err != nil {
+			t.Fatal(err)
+		}
+		mark := "good"
+		if strings.Contains(content, "BROKEN") {
+			mark = "bad"
+		}
+		if _, res, err = gitBisect(ctx, nil, bisectIn{Path: dir, Mode: mark}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !strings.Contains(res.Output, "first bad commit") || !strings.Contains(res.Output, "c2") {
+		t.Fatalf("bisect result: %q", res.Output)
+	}
+
+	// reset ends the session and returns to main.
+	if _, _, err := gitBisect(ctx, nil, bisectIn{Path: dir, Mode: "reset"}); err != nil {
+		t.Fatal(err)
+	}
+	if branch, err := runGit(ctx, dir, "symbolic-ref", "--short", "HEAD"); err != nil || strings.TrimSpace(branch) != "main" {
+		t.Fatalf("post-reset branch: %q err=%v", branch, err)
+	}
+	if out, err := bisectRun(ctx, dir, "bisect", "log"); err == nil {
+		t.Fatalf("bisect log after reset must fail, got %q", out)
+	}
+}
+
 func TestBranchModes(t *testing.T) {
 	dir := setupRepo(t)
 	ctx := context.Background()
@@ -482,6 +533,9 @@ func TestReadOnlyMode(t *testing.T) {
 	}
 	if _, _, err := gitWorktree(ctx, nil, worktreeIn{Path: dir, Mode: "add", Name: "x"}); err == nil {
 		t.Fatal("worktree add must be rejected in read-only mode")
+	}
+	if _, _, err := gitBisect(ctx, nil, bisectIn{Path: dir, Mode: "start"}); err == nil {
+		t.Fatal("bisect start must be rejected in read-only mode")
 	}
 }
 

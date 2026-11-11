@@ -1162,3 +1162,75 @@ func parseWorktrees(ctx context.Context, main, porcelain string) ([]worktreeInfo
 	}
 	return wts, nil
 }
+
+type bisectIn struct {
+	Path string `json:"path"`
+	Mode string `json:"mode"`           // start | good | bad | skip | log | reset
+	Bad  string `json:"bad,omitempty"`  // start: rev known to be bad (default HEAD)
+	Good string `json:"good,omitempty"` // start: rev known to be good
+	Rev  string `json:"rev,omitempty"`  // good/bad/skip: rev to mark (default HEAD)
+}
+
+// bisectRun combines stdout and stderr: bisect prints its candidate
+// selection and verdict on either stream.
+func bisectRun(ctx context.Context, root string, args ...string) (string, error) {
+	stdout, stderr, err := runGitFull(ctx, root, args...)
+	return strings.TrimSpace(stdout + stderr), err
+}
+
+// gitBisect drives a bisection session across multiple calls: start marks
+// the endpoints, each checked-out candidate is tested by the caller and
+// marked with good/bad/skip until git names the first bad commit, then
+// reset ends the session. There is deliberately no bisect run mode: it
+// would mean executing arbitrary commands for the caller.
+func gitBisect(ctx context.Context, req *mcp.CallToolRequest, in bisectIn) (*mcp.CallToolResult, textOut, error) {
+	root, err := resolveRepo(in.Path)
+	if err != nil {
+		return nil, textOut{}, err
+	}
+	if err := rejectWriteMode(in.Mode, "log"); err != nil {
+		return nil, textOut{}, err
+	}
+	if err := rejectFlag("bad", in.Bad); err != nil {
+		return nil, textOut{}, err
+	}
+	if err := rejectFlag("good", in.Good); err != nil {
+		return nil, textOut{}, err
+	}
+	if err := rejectFlag("rev", in.Rev); err != nil {
+		return nil, textOut{}, err
+	}
+	switch in.Mode {
+	case "start":
+		out, err := bisectRun(ctx, root, "bisect", "start")
+		if err != nil {
+			return nil, textOut{}, err
+		}
+		for _, mark := range []struct{ rev, arg string }{{in.Bad, "bad"}, {in.Good, "good"}} {
+			if mark.rev == "" {
+				continue
+			}
+			m, err := bisectRun(ctx, root, "bisect", mark.arg, mark.rev)
+			if err != nil {
+				return nil, textOut{}, err
+			}
+			out += "\n" + m
+		}
+		return nil, textOut{Output: out}, nil
+	case "good", "bad", "skip":
+		args := []string{"bisect", in.Mode}
+		if in.Rev != "" {
+			args = append(args, in.Rev)
+		}
+		out, err := bisectRun(ctx, root, args...)
+		return nil, textOut{Output: out}, err
+	case "log":
+		out, err := bisectRun(ctx, root, "bisect", "log")
+		return nil, textOut{Output: out}, err
+	case "reset":
+		out, err := bisectRun(ctx, root, "bisect", "reset")
+		return nil, textOut{Output: out}, err
+	default:
+		return nil, textOut{}, fmt.Errorf("unknown mode %q (want start|good|bad|skip|log|reset)", in.Mode)
+	}
+}
