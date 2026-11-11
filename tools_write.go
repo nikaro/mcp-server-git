@@ -460,6 +460,26 @@ func conflictedFiles(ctx context.Context, root string) []string {
 	return out
 }
 
+// runSequencer executes a rebase, revert or cherry-pick command and maps a
+// conflict stop onto a structured result instead of an error: the caller
+// resolves the listed files, stages them and resumes with continue=true.
+func runSequencer(ctx context.Context, root string, args []string, resuming bool) (sequencerOut, error) {
+	stdout, stderr, err := runGitFull(ctx, root, args...)
+	combined := stdout + stderr
+	if err != nil {
+		if !resuming && strings.Contains(combined, "CONFLICT") {
+			return sequencerOut{
+				Success:         false,
+				Conflicts:       true,
+				ConflictedFiles: conflictedFiles(ctx, root),
+				Message:         strings.TrimSpace(combined),
+			}, nil
+		}
+		return sequencerOut{}, err
+	}
+	return sequencerOut{Success: true, Message: strings.TrimSpace(combined)}, nil
+}
+
 type rebaseIn struct {
 	Path     string `json:"path"`
 	Target   string `json:"target,omitempty"` // upstream to rebase onto; ignored by abort/continue
@@ -491,23 +511,8 @@ func gitRebase(ctx context.Context, req *mcp.CallToolRequest, in rebaseIn) (*mcp
 		}
 		args = append(args, in.Target)
 	}
-	stdout, stderr, err := runGitFull(ctx, root, args...)
-	combined := stdout + stderr
-	if err != nil {
-		// A rebase that stops on conflicts exits non-zero; that is a
-		// result, not a failure — surface the conflicted files for the
-		// model to act on (stage resolved files, then continue=true).
-		if !resuming && strings.Contains(combined, "CONFLICT") {
-			return nil, sequencerOut{
-				Success:         false,
-				Conflicts:       true,
-				ConflictedFiles: conflictedFiles(ctx, root),
-				Message:         strings.TrimSpace(combined),
-			}, nil
-		}
-		return nil, sequencerOut{}, err
-	}
-	return nil, sequencerOut{Success: true, Message: strings.TrimSpace(combined)}, nil
+	out, err := runSequencer(ctx, root, args, resuming)
+	return nil, out, err
 }
 
 type revertIn struct {
@@ -548,20 +553,49 @@ func gitRevert(ctx context.Context, req *mcp.CallToolRequest, in revertIn) (*mcp
 		}
 		args = append(args, in.Commits...)
 	}
-	stdout, stderr, err := runGitFull(ctx, root, args...)
-	combined := stdout + stderr
+	out, err := runSequencer(ctx, root, args, resuming)
+	return nil, out, err
+}
+
+type cherryPickIn struct {
+	Path         string   `json:"path"`
+	Commits      []string `json:"commits,omitempty"`      // SHAs or ranges, e.g. main..backport
+	RecordOrigin bool     `json:"recordOrigin,omitempty"` // -x: append "(cherry picked from commit ...)"
+	NoCommit     bool     `json:"noCommit,omitempty"`     // stage the result without committing
+	Abort        bool     `json:"abort,omitempty"`
+	Continue     bool     `json:"continue,omitempty"`
+}
+
+func gitCherryPick(ctx context.Context, req *mcp.CallToolRequest, in cherryPickIn) (*mcp.CallToolResult, sequencerOut, error) {
+	root, err := resolveRepo(in.Path)
 	if err != nil {
-		if !resuming && strings.Contains(combined, "CONFLICT") {
-			return nil, sequencerOut{
-				Success:         false,
-				Conflicts:       true,
-				ConflictedFiles: conflictedFiles(ctx, root),
-				Message:         strings.TrimSpace(combined),
-			}, nil
-		}
 		return nil, sequencerOut{}, err
 	}
-	return nil, sequencerOut{Success: true, Message: strings.TrimSpace(combined)}, nil
+	resuming := in.Abort || in.Continue
+	// core.editor=true keeps every message-editing prompt a no-op, so the
+	// tool never blocks on (or fails without) a TTY — see gitRebase.
+	args := []string{"-c", "core.editor=true", "cherry-pick"}
+	if in.Abort {
+		args = append(args, "--abort")
+	} else if in.Continue {
+		args = append(args, "--continue")
+	} else {
+		if len(in.Commits) == 0 {
+			return nil, sequencerOut{}, fmt.Errorf("commits is required")
+		}
+		if err := rejectFlags("commit", in.Commits); err != nil {
+			return nil, sequencerOut{}, err
+		}
+		if in.RecordOrigin {
+			args = append(args, "-x")
+		}
+		if in.NoCommit {
+			args = append(args, "--no-commit")
+		}
+		args = append(args, in.Commits...)
+	}
+	out, err := runSequencer(ctx, root, args, resuming)
+	return nil, out, err
 }
 
 type resetIn struct {

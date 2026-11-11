@@ -276,6 +276,37 @@ func TestRevert(t *testing.T) {
 	}
 }
 
+func TestCherryPick(t *testing.T) {
+	dir := setupRepo(t)
+	ctx := context.Background()
+
+	// Commit on side, then pick it onto main with origin recorded.
+	if _, _, err := gitCheckout(ctx, nil, checkoutIn{Path: dir, Target: "side", CreateBranch: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("picked\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := gitCommit(ctx, nil, commitIn{Path: dir, Message: "side commit", FilesToStage: []string{"a.txt"}}); err != nil {
+		t.Fatal(err)
+	}
+	sha, err := runGit(ctx, dir, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := gitCheckout(ctx, nil, checkoutIn{Path: dir, Target: "main"}); err != nil {
+		t.Fatal(err)
+	}
+	_, out, err := gitCherryPick(ctx, nil, cherryPickIn{Path: dir, Commits: []string{strings.TrimSpace(sha)}, RecordOrigin: true})
+	if err != nil || !out.Success {
+		t.Fatalf("cherry-pick: %+v err=%v", out, err)
+	}
+	if msg, err := runGit(ctx, dir, "log", "-1", "--format=%B"); err != nil ||
+		!strings.Contains(msg, "side commit") || !strings.Contains(msg, "cherry picked from commit") {
+		t.Fatalf("picked message: %q err=%v", msg, err)
+	}
+}
+
 func TestBranchModes(t *testing.T) {
 	dir := setupRepo(t)
 	ctx := context.Background()

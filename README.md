@@ -83,7 +83,8 @@ One tool per git subcommand; operations within a subcommand are selected with a
   `createBranch`, `track`, `force`, `paths`), `git_merge` (`branch`, `abort`,
   `noFastForward`, `squash`, `strategy`, `message`, `sign`), `git_rebase`
   (`target`, `onto`, `abort`, `continue`), `git_revert` (`commits`, `mainline`,
-  `noCommit`, `abort`, `continue`), `git_reset`
+  `noCommit`, `abort`, `continue`), `git_cherry_pick` (`commits`,
+  `recordOrigin`, `noCommit`, `abort`, `continue`), `git_reset`
   (`mode`=soft|mixed|hard|merge|keep, `target`), `git_push`, `git_pull`,
   `git_fetch`
 
