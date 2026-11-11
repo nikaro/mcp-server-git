@@ -76,7 +76,8 @@ One tool per git subcommand; operations within a subcommand are selected with a
   `git_reflog`
 - **Manage**: `git_branch` (mode=list|create|delete|rename|show-current),
   `git_remote` (list|add|remove|rename|get-url|set-url), `git_tag`
-  (list|create|delete|verify), `git_stash` (list|push|pop|apply|drop|clear)
+  (list|create|delete|verify), `git_stash` (list|push|pop|apply|drop|clear),
+  `git_worktree` (list|add|remove|prune; managed .worktrees/ layout)
 - **Write**: `git_init`, `git_clone` (`url`, `bare`, `depth`, `branch`),
   `git_add`, `git_commit` (`message`, `sign`, `amend`, `allowEmpty`, `noVerify`,
   `authorName`/`authorEmail`, `filesToStage`), `git_checkout` (`target`,

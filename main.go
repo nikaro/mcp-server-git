@@ -99,6 +99,10 @@ func main() {
 		Name:        "git_stash",
 		Description: "Stash operations: mode=list|push|pop|apply|drop|clear. push takes message/includeUntracked/keepIndex/files; pop/apply/drop take stashRef (e.g. stash@{1}); list takes limit. Only read-only mode when GIT_MCP_READ_ONLY is set.",
 	}, gitStash)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "git_worktree",
+		Description: `Manage linked worktrees under .worktrees/ inside the repository (excluded from status, visible to the caller). mode=list (default, structured; paths relative to the repo root) | add (name required; branch checks out an existing branch, newBranch creates a branch (default name) optionally from startPoint) | remove (name, force=true for dirty/locked) | prune (stale entries). Only read-only mode when GIT_MCP_READ_ONLY is set.`,
+	}, gitWorktree)
 
 	if !readOnlyMode() {
 		// Write-only tools: not registered at all in read-only mode.

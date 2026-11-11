@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -982,4 +983,182 @@ func gitTag(ctx context.Context, req *mcp.CallToolRequest, in tagIn) (*mcp.CallT
 	default:
 		return nil, textOut{}, fmt.Errorf("unknown mode %q (want list|create|delete|verify)", mode)
 	}
+}
+
+type worktreeIn struct {
+	Path       string `json:"path"`
+	Mode       string `json:"mode"`                 // list | add | remove | prune
+	Name       string `json:"name,omitempty"`       // add/remove: directory under .worktrees/
+	Branch     string `json:"branch,omitempty"`     // add: existing branch to check out
+	NewBranch  string `json:"newBranch,omitempty"`  // add: branch to create (defaults to name)
+	StartPoint string `json:"startPoint,omitempty"` // add: start point for newBranch (default HEAD)
+	Force      bool   `json:"force,omitempty"`      // remove: override dirty/locked protection
+}
+
+type worktreeInfo struct {
+	Path   string `json:"path"`
+	Head   string `json:"head"`
+	Branch string `json:"branch,omitempty"` // empty when detached
+}
+
+type worktreeOut struct {
+	Mode      string         `json:"mode"`
+	Worktrees []worktreeInfo `json:"worktrees,omitempty"`
+	Message   string         `json:"message,omitempty"`
+}
+
+// worktreeName validates the directory name for a managed worktree. Only a
+// single safe path token is accepted: the layout .worktrees/<name> keeps
+// worktrees inside the main work tree, where the caller can see them.
+func worktreeName(name string) (string, error) {
+	name = strings.TrimSpace(name)
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\") || strings.HasPrefix(name, "-") {
+		return "", fmt.Errorf("name must be a single path token (no separators, '.' or '..')")
+	}
+	return name, nil
+}
+
+// mainWorktreeRoot resolves the primary work tree of the repository, so
+// managed worktrees land under its .worktrees/ even when the caller passes
+// a path inside a linked worktree.
+func mainWorktreeRoot(ctx context.Context, root string) string {
+	out, err := runGit(ctx, root, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	if err != nil {
+		return root
+	}
+	common := strings.TrimSpace(out)
+	if main := strings.TrimSuffix(common, "/.git"); main != common {
+		return main
+	}
+	return root
+}
+
+// excludeWorktrees keeps .worktrees/ out of the main work tree's status and
+// 'git add --all': without it every linked worktree would surface as
+// untracked and be staged wholesale. Best effort — a failure to update the
+// exclude file must not fail the add.
+func excludeWorktrees(root string) {
+	exclude := filepath.Join(root, ".git", "info", "exclude")
+	data, err := os.ReadFile(exclude)
+	if err == nil && strings.Contains(string(data), ".worktrees/") {
+		return
+	}
+	f, err := os.OpenFile(exclude, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return
+	}
+	defer func() { _ = f.Close() }()
+	if len(data) > 0 && data[len(data)-1] != '\n' {
+		_, _ = f.WriteString("\n")
+	}
+	_, _ = f.WriteString(".worktrees/\n")
+}
+
+func gitWorktree(ctx context.Context, req *mcp.CallToolRequest, in worktreeIn) (*mcp.CallToolResult, worktreeOut, error) {
+	root, err := resolveRepo(in.Path)
+	if err != nil {
+		return nil, worktreeOut{}, err
+	}
+	main := mainWorktreeRoot(ctx, root)
+	mode := in.Mode
+	if mode == "" {
+		mode = "list"
+	}
+	if err := rejectWriteMode(mode, "list"); err != nil {
+		return nil, worktreeOut{}, err
+	}
+	switch mode {
+	case "list":
+		out, err := runGit(ctx, main, "worktree", "list", "--porcelain")
+		if err != nil {
+			return nil, worktreeOut{}, err
+		}
+		wts, err := parseWorktrees(ctx, main, out)
+		if err != nil {
+			return nil, worktreeOut{}, err
+		}
+		return nil, worktreeOut{Mode: mode, Worktrees: wts}, nil
+	case "add":
+		name, err := worktreeName(in.Name)
+		if err != nil {
+			return nil, worktreeOut{}, err
+		}
+		target := filepath.Join(main, ".worktrees", name)
+		var args []string
+		switch {
+		case in.Branch != "":
+			if in.NewBranch != "" || in.StartPoint != "" {
+				return nil, worktreeOut{}, fmt.Errorf("branch is mutually exclusive with newBranch/startPoint")
+			}
+			if err := rejectFlag("branch", in.Branch); err != nil {
+				return nil, worktreeOut{}, err
+			}
+			args = []string{"worktree", "add", target, in.Branch}
+		default:
+			branch := in.NewBranch
+			if branch == "" {
+				branch = name
+			}
+			args = []string{"worktree", "add", "-b", branch, target}
+			if in.StartPoint != "" {
+				if err := rejectFlag("startPoint", in.StartPoint); err != nil {
+					return nil, worktreeOut{}, err
+				}
+				args = append(args, in.StartPoint)
+			}
+		}
+		out, err := runGit(ctx, main, args...)
+		if err != nil {
+			return nil, worktreeOut{}, err
+		}
+		excludeWorktrees(main)
+		return nil, worktreeOut{Mode: mode, Message: strings.TrimSpace(out)}, nil
+	case "remove":
+		name, err := worktreeName(in.Name)
+		if err != nil {
+			return nil, worktreeOut{}, err
+		}
+		args := []string{"worktree", "remove"}
+		if in.Force {
+			args = append(args, "--force")
+		}
+		out, err := runGit(ctx, main, append(args, filepath.Join(main, ".worktrees", name))...)
+		if err != nil {
+			return nil, worktreeOut{}, err
+		}
+		return nil, worktreeOut{Mode: mode, Message: strings.TrimSpace(out)}, nil
+	case "prune":
+		out, err := runGit(ctx, main, "worktree", "prune")
+		if err != nil {
+			return nil, worktreeOut{}, err
+		}
+		return nil, worktreeOut{Mode: mode, Message: strings.TrimSpace(out)}, nil
+	default:
+		return nil, worktreeOut{}, fmt.Errorf("unknown mode %q (want list|add|remove|prune)", mode)
+	}
+}
+
+// parseWorktrees converts 'git worktree list --porcelain' into structured
+// entries. Paths under the main work tree are shown relative to it, so the
+// caller can address .worktrees/<name> in its own view of the filesystem.
+func parseWorktrees(ctx context.Context, main, porcelain string) ([]worktreeInfo, error) {
+	var wts []worktreeInfo
+	var cur *worktreeInfo
+	for _, line := range strings.Split(porcelain, "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(line, "worktree "):
+			wts = append(wts, worktreeInfo{})
+			cur = &wts[len(wts)-1]
+			cur.Path = strings.TrimPrefix(line, "worktree ")
+			if rel, err := filepath.Rel(main, cur.Path); err == nil && rel != "" && !strings.HasPrefix(rel, "..") {
+				cur.Path = rel
+			}
+		case cur != nil && strings.HasPrefix(line, "HEAD "):
+			cur.Head = strings.TrimPrefix(line, "HEAD ")
+		case cur != nil && strings.HasPrefix(line, "branch "):
+			cur.Branch = strings.TrimPrefix(strings.TrimPrefix(line, "branch "), "refs/heads/")
+		}
+	}
+	return wts, nil
 }

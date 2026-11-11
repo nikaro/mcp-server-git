@@ -340,6 +340,80 @@ func TestDestinationChecks(t *testing.T) {
 	}
 }
 
+func TestWorktree(t *testing.T) {
+	dir := setupRepo(t)
+	ctx := context.Background()
+
+	// add: default creates a branch named after the worktree at HEAD.
+	if _, _, err := gitWorktree(ctx, nil, worktreeIn{Path: dir, Mode: "add", Name: "wt1"}); err != nil {
+		t.Fatal(err)
+	}
+	_, list, err := gitWorktree(ctx, nil, worktreeIn{Path: dir, Mode: "list"})
+	if err != nil || len(list.Worktrees) != 2 {
+		t.Fatalf("list: %+v err=%v", list, err)
+	}
+	if list.Worktrees[0].Path != "." || list.Worktrees[0].Branch != "main" {
+		t.Fatalf("main entry: %+v", list.Worktrees[0])
+	}
+	if list.Worktrees[1].Path != filepath.Join(".worktrees", "wt1") || list.Worktrees[1].Branch != "wt1" {
+		t.Fatalf("wt1 entry: %+v", list.Worktrees[1])
+	}
+
+	// Work in the linked worktree with the normal tools, using the path as
+	// the caller sees it (relative to the repo root).
+	wt := filepath.Join(dir, ".worktrees", "wt1")
+	if err := os.WriteFile(filepath.Join(wt, "a.txt"), []byte("wt\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := gitCommit(ctx, nil, commitIn{Path: wt, Message: "from wt", FilesToStage: []string{"a.txt"}}); err != nil {
+		t.Fatal(err)
+	}
+	// The linked worktree must be invisible in the main work tree's status.
+	status, err := runGit(ctx, dir, "status", "--porcelain")
+	if err != nil || status != "" {
+		t.Fatalf("main status: %q err=%v", status, err)
+	}
+
+	// add an existing branch (side == main; not checked out anywhere).
+	if _, err := runGit(ctx, dir, "branch", "side"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := gitWorktree(ctx, nil, worktreeIn{Path: dir, Mode: "add", Name: "wt2", Branch: "side"}); err != nil {
+		t.Fatal(err)
+	}
+	_, list, err = gitWorktree(ctx, nil, worktreeIn{Path: dir, Mode: "list"})
+	if err != nil || len(list.Worktrees) != 3 || list.Worktrees[2].Branch != "side" {
+		t.Fatalf("list after side add: %+v err=%v", list, err)
+	}
+	if _, _, err := gitWorktree(ctx, nil, worktreeIn{Path: dir, Mode: "remove", Name: "wt2"}); err != nil {
+		t.Fatal(err)
+	}
+	_, list, err = gitWorktree(ctx, nil, worktreeIn{Path: dir, Mode: "list"})
+	if err != nil || len(list.Worktrees) != 2 {
+		t.Fatalf("list after remove: %+v err=%v", list, err)
+	}
+
+	// The .worktrees/ layout is enforced: no escaping the directory.
+	for _, bad := range []string{"../escape", "sub/x", "..", "."} {
+		if _, _, err := gitWorktree(ctx, nil, worktreeIn{Path: dir, Mode: "add", Name: bad}); err == nil {
+			t.Fatalf("name %q must be rejected", bad)
+		}
+	}
+	// remove of a dirty worktree is refused without force, prune is a no-op.
+	if err := os.WriteFile(filepath.Join(wt, "a.txt"), []byte("dirty\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := gitWorktree(ctx, nil, worktreeIn{Path: dir, Mode: "remove", Name: "wt1"}); err == nil {
+		t.Fatal("remove of dirty worktree must be refused")
+	}
+	if _, _, err := gitWorktree(ctx, nil, worktreeIn{Path: dir, Mode: "remove", Name: "wt1", Force: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := gitWorktree(ctx, nil, worktreeIn{Path: dir, Mode: "prune"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestBranchModes(t *testing.T) {
 	dir := setupRepo(t)
 	ctx := context.Background()
@@ -405,6 +479,9 @@ func TestReadOnlyMode(t *testing.T) {
 	}
 	if _, _, err := gitBranch(ctx, nil, branchIn{Path: dir, Mode: "show-current"}); err != nil {
 		t.Fatal(err)
+	}
+	if _, _, err := gitWorktree(ctx, nil, worktreeIn{Path: dir, Mode: "add", Name: "x"}); err == nil {
+		t.Fatal("worktree add must be rejected in read-only mode")
 	}
 }
 
