@@ -418,17 +418,10 @@ func gitMerge(ctx context.Context, req *mcp.CallToolRequest, in mergeIn) (*mcp.C
 		// A merge that stops on conflicts exits non-zero; that is a result,
 		// not a failure — surface the conflicted files for the model to act on.
 		if !in.Abort && strings.Contains(combined, "CONFLICT") {
-			files, _ := runGit(ctx, root, "diff", "--name-only", "--diff-filter=U")
-			var conflicted []string
-			for _, f := range strings.Split(files, "\n") {
-				if f = strings.TrimSpace(f); f != "" {
-					conflicted = append(conflicted, f)
-				}
-			}
 			return nil, mergeOut{
 				Success:         false,
 				Conflicts:       true,
-				ConflictedFiles: conflicted,
+				ConflictedFiles: conflictedFiles(ctx, root),
 				Message:         strings.TrimSpace(combined),
 			}, nil
 		}
@@ -444,6 +437,29 @@ func gitMerge(ctx context.Context, req *mcp.CallToolRequest, in mergeIn) (*mcp.C
 	return nil, out, nil
 }
 
+// sequencerOut is the shared result of the history-sequencing tools
+// (rebase, revert, cherry-pick) that can stop on conflicts.
+type sequencerOut struct {
+	Success         bool     `json:"success"`
+	Conflicts       bool     `json:"conflicts"`
+	ConflictedFiles []string `json:"conflictedFiles,omitempty"`
+	Message         string   `json:"message"`
+}
+
+// conflictedFiles lists files with unresolved conflicts after a merge,
+// rebase, revert or cherry-pick stopped on them. Best effort: the list is
+// empty when git cannot report it.
+func conflictedFiles(ctx context.Context, root string) []string {
+	files, _ := runGit(ctx, root, "diff", "--name-only", "--diff-filter=U")
+	var out []string
+	for _, f := range strings.Split(files, "\n") {
+		if f = strings.TrimSpace(f); f != "" {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
 type rebaseIn struct {
 	Path     string `json:"path"`
 	Target   string `json:"target,omitempty"` // upstream to rebase onto; ignored by abort/continue
@@ -452,17 +468,10 @@ type rebaseIn struct {
 	Continue bool   `json:"continue,omitempty"`
 }
 
-type rebaseOut struct {
-	Success         bool     `json:"success"`
-	Conflicts       bool     `json:"conflicts"`
-	ConflictedFiles []string `json:"conflictedFiles,omitempty"`
-	Message         string   `json:"message"`
-}
-
-func gitRebase(ctx context.Context, req *mcp.CallToolRequest, in rebaseIn) (*mcp.CallToolResult, rebaseOut, error) {
+func gitRebase(ctx context.Context, req *mcp.CallToolRequest, in rebaseIn) (*mcp.CallToolResult, sequencerOut, error) {
 	root, err := resolveRepo(in.Path)
 	if err != nil {
-		return nil, rebaseOut{}, err
+		return nil, sequencerOut{}, err
 	}
 	resuming := in.Abort || in.Continue
 	// Rebase --continue replays the commit with an editor prompt for its
@@ -475,7 +484,7 @@ func gitRebase(ctx context.Context, req *mcp.CallToolRequest, in rebaseIn) (*mcp
 		args = append(args, "--continue")
 	} else {
 		if err := rejectFlag("target", in.Target); err != nil {
-			return nil, rebaseOut{}, err
+			return nil, sequencerOut{}, err
 		}
 		if in.Onto != "" {
 			args = append(args, "--onto", in.Onto)
@@ -489,23 +498,70 @@ func gitRebase(ctx context.Context, req *mcp.CallToolRequest, in rebaseIn) (*mcp
 		// result, not a failure — surface the conflicted files for the
 		// model to act on (stage resolved files, then continue=true).
 		if !resuming && strings.Contains(combined, "CONFLICT") {
-			files, _ := runGit(ctx, root, "diff", "--name-only", "--diff-filter=U")
-			var conflicted []string
-			for _, f := range strings.Split(files, "\n") {
-				if f = strings.TrimSpace(f); f != "" {
-					conflicted = append(conflicted, f)
-				}
-			}
-			return nil, rebaseOut{
+			return nil, sequencerOut{
 				Success:         false,
 				Conflicts:       true,
-				ConflictedFiles: conflicted,
+				ConflictedFiles: conflictedFiles(ctx, root),
 				Message:         strings.TrimSpace(combined),
 			}, nil
 		}
-		return nil, rebaseOut{}, err
+		return nil, sequencerOut{}, err
 	}
-	return nil, rebaseOut{Success: true, Message: strings.TrimSpace(combined)}, nil
+	return nil, sequencerOut{Success: true, Message: strings.TrimSpace(combined)}, nil
+}
+
+type revertIn struct {
+	Path     string   `json:"path"`
+	Commits  []string `json:"commits,omitempty"` // SHAs or ranges, e.g. HEAD~2..HEAD
+	Abort    bool     `json:"abort,omitempty"`
+	Continue bool     `json:"continue,omitempty"`
+	Mainline int      `json:"mainline,omitempty"` // -m N; git requires it to revert a merge commit
+	NoCommit bool     `json:"noCommit,omitempty"` // stage the inverse change without committing
+}
+
+func gitRevert(ctx context.Context, req *mcp.CallToolRequest, in revertIn) (*mcp.CallToolResult, sequencerOut, error) {
+	root, err := resolveRepo(in.Path)
+	if err != nil {
+		return nil, sequencerOut{}, err
+	}
+	resuming := in.Abort || in.Continue
+	// core.editor=true keeps every message-editing prompt a no-op, so the
+	// tool never blocks on (or fails without) a TTY — see gitRebase.
+	args := []string{"-c", "core.editor=true", "revert"}
+	if in.Abort {
+		args = append(args, "--abort")
+	} else if in.Continue {
+		args = append(args, "--continue")
+	} else {
+		if len(in.Commits) == 0 {
+			return nil, sequencerOut{}, fmt.Errorf("commits is required")
+		}
+		if err := rejectFlags("commit", in.Commits); err != nil {
+			return nil, sequencerOut{}, err
+		}
+		args = append(args, "--no-edit")
+		if in.Mainline > 0 {
+			args = append(args, "-m", strconv.Itoa(in.Mainline))
+		}
+		if in.NoCommit {
+			args = append(args, "--no-commit")
+		}
+		args = append(args, in.Commits...)
+	}
+	stdout, stderr, err := runGitFull(ctx, root, args...)
+	combined := stdout + stderr
+	if err != nil {
+		if !resuming && strings.Contains(combined, "CONFLICT") {
+			return nil, sequencerOut{
+				Success:         false,
+				Conflicts:       true,
+				ConflictedFiles: conflictedFiles(ctx, root),
+				Message:         strings.TrimSpace(combined),
+			}, nil
+		}
+		return nil, sequencerOut{}, err
+	}
+	return nil, sequencerOut{Success: true, Message: strings.TrimSpace(combined)}, nil
 }
 
 type resetIn struct {

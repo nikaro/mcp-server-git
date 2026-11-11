@@ -132,6 +132,10 @@ Signing: by default NO signing flag is passed, so git's own config decides (comm
 			Description: `Rebase the current branch onto target (e.g. main or origin/main); onto rebases --onto a different base. On conflicts the result has success=false, conflicts=true and the conflicted file list (not an error). abort=true runs 'git rebase --abort'; continue=true resumes once resolved conflicts are staged.`,
 		}, gitRebase)
 		mcp.AddTool(server, &mcp.Tool{
+			Name:        "git_revert",
+			Description: `Revert commits (commits: SHAs or ranges like HEAD~2..HEAD) by creating inverse commits. mainline is the parent number git requires when reverting a merge commit, noCommit stages the result without committing, abort/continue manage an in-progress revert. On conflicts the result has success=false, conflicts=true and the conflicted file list (not an error).`,
+		}, gitRevert)
+		mcp.AddTool(server, &mcp.Tool{
 			Name:        "git_reset",
 			Description: "Reset the index/working tree: mode is soft|mixed|hard|merge|keep, target defaults to HEAD.",
 		}, gitReset)

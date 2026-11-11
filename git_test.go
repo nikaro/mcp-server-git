@@ -242,6 +242,40 @@ func TestRebase(t *testing.T) {
 	}
 }
 
+func TestRevert(t *testing.T) {
+	dir := setupRepo(t)
+	ctx := context.Background()
+
+	// Two successive edits of the same line: reverting the first conflicts.
+	for _, e := range [][2]string{{"one\nTWO\n", "edit1"}, {"one\nTHREE\n", "edit2"}} {
+		if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte(e[0]), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := gitCommit(ctx, nil, commitIn{Path: dir, Message: e[1], FilesToStage: []string{"a.txt"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, out, err := gitRevert(ctx, nil, revertIn{Path: dir, Commits: []string{"HEAD~1"}})
+	if err != nil {
+		t.Fatalf("conflicted revert must not be an error: %v", err)
+	}
+	if out.Success || !out.Conflicts || len(out.ConflictedFiles) != 1 {
+		t.Fatalf("revert: %+v", out)
+	}
+	if _, _, err := gitRevert(ctx, nil, revertIn{Path: dir, Abort: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reverting the latest change applies cleanly.
+	_, out, err = gitRevert(ctx, nil, revertIn{Path: dir, Commits: []string{"HEAD"}})
+	if err != nil || !out.Success {
+		t.Fatalf("revert: %+v err=%v", out, err)
+	}
+	if content, err := os.ReadFile(filepath.Join(dir, "a.txt")); err != nil || string(content) != "one\nTWO\n" {
+		t.Fatalf("reverted content: %q err=%v", content, err)
+	}
+}
+
 func TestBranchModes(t *testing.T) {
 	dir := setupRepo(t)
 	ctx := context.Background()
