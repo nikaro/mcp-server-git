@@ -6,7 +6,7 @@ when:
 
 steps:
   test:
-    image: docker.io/golang:1.26
+    image: docker.io/golang:1.27
     commands:
       - go mod tidy
       - git diff --exit-code go.mod go.sum
