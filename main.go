@@ -86,7 +86,7 @@ func main() {
 	// is set their handlers reject every mutating mode.
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "git_branch",
-		Description: "Manage branches. mode=list (default, structured list with current/commitHash/upstream; all/remote/limit filter it) | create (branchName, startPoint, force) | delete (branchName, force) | rename (branchName=old or current, newBranchName, force) | show-current. Only read-only modes when GIT_MCP_READ_ONLY is set.",
+		Description: "Manage branches. mode=list (default, structured list with current/commitHash/upstream; all/remote/limit filter it) | create (branchName, startPoint, force; does NOT switch HEAD — use git_checkout with createBranch=true for branch+switch; response reports currentBranch and the new branch's commitHash) | delete (branchName, force) | rename (branchName=old or current, newBranchName, force) | show-current. Only read-only modes when GIT_MCP_READ_ONLY is set.",
 	}, gitBranch)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "git_remote",

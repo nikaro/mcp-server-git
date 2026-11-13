@@ -469,8 +469,15 @@ func TestBranchModes(t *testing.T) {
 	dir := setupRepo(t)
 	ctx := context.Background()
 
-	if _, _, err := gitBranch(ctx, nil, branchIn{Path: dir, Mode: "create", BranchName: "feature"}); err != nil {
+	_, created, err := gitBranch(ctx, nil, branchIn{Path: dir, Mode: "create", BranchName: "feature"})
+	if err != nil {
 		t.Fatal(err)
+	}
+	if created.CurrentBranch != "main" {
+		t.Fatalf("create must not switch HEAD, current=%q", created.CurrentBranch)
+	}
+	if len(created.Branches) != 1 || created.Branches[0].Name != "feature" || created.Branches[0].Current || created.Branches[0].CommitHash == "" {
+		t.Fatalf("create response: %+v", created)
 	}
 	_, list, err := gitBranch(ctx, nil, branchIn{Path: dir, Mode: "list"})
 	if err != nil || len(list.Branches) != 2 {

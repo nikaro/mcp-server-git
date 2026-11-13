@@ -283,7 +283,26 @@ func gitBranch(ctx context.Context, req *mcp.CallToolRequest, in branchIn) (*mcp
 			args = append(args, in.StartPoint)
 		}
 		out, err := runGit(ctx, root, args...)
-		return nil, branchOut{Mode: mode, Message: strings.TrimSpace(out)}, err
+		if err != nil {
+			return nil, branchOut{Mode: mode, Message: strings.TrimSpace(out)}, err
+		}
+		hash, err := runGit(ctx, root, "rev-parse", "--verify", in.BranchName)
+		if err != nil {
+			return nil, branchOut{}, err
+		}
+		cur, err := runGit(ctx, root, "branch", "--show-current")
+		if err != nil {
+			return nil, branchOut{}, err
+		}
+		// create keeps HEAD on the previous branch (git branch semantics);
+		// echoing currentBranch and the new branch's hash lets callers
+		// detect that without a follow-up list/show-current round-trip.
+		return nil, branchOut{
+			Mode:          mode,
+			Message:       strings.TrimSpace(out),
+			CurrentBranch: strings.TrimSpace(cur),
+			Branches:      []branchInfo{{Name: in.BranchName, CommitHash: strings.TrimSpace(hash)}},
+		}, nil
 	case "delete":
 		if in.BranchName == "" {
 			return nil, branchOut{}, fmt.Errorf("branchName is required for mode=delete")
